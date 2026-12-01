@@ -1,0 +1,14 @@
+{
+  "name": "flow-diag",
+  "description": "flow-diag: interactive architecture maps and request walkthroughs for any project.",
+  "owner": {
+    "name": "MuraliMantha"
+  },
+  "plugins": [
+    {
+      "name": "flow-diag",
+      "source": "./plugin/flow-diag",
+      "description": "Map your project's architecture and walk requests through its real modules in an interactive browser view."
+    }
+  ]
+}

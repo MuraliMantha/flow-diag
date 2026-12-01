@@ -1,0 +1,76 @@
+{
+  "schemaVersion": 1,
+  "project": {
+    "name": "Example Shop",
+    "description": "A sample online store (Next.js storefront, Node API, Postgres, Redis queue, Stripe). Use it to try flow-diag."
+  },
+  "modules": [
+    { "id": "storefront", "name": "Storefront", "layer": "frontend", "tech": "Next.js", "summary": "The customer-facing site: catalog, cart, checkout and order history.", "paths": ["apps/storefront/src/app"] },
+    { "id": "admin", "name": "Admin console", "layer": "frontend", "tech": "React + Vite", "summary": "Back office for staff: products, orders, refunds and reports.", "paths": ["apps/admin/src"] },
+    { "id": "api", "name": "API layer", "layer": "core", "tech": "Fastify /api", "summary": "Routes every HTTP request, validates input with zod and wraps responses in a standard envelope.", "paths": ["services/api/src/routes", "services/api/src/plugins"] },
+    { "id": "auth", "name": "Auth & roles", "layer": "core", "tech": "JWT + RBAC", "summary": "Verifies the session token and checks the caller's role before a route runs.", "paths": ["services/api/src/auth"] },
+    { "id": "queue", "name": "Job queue", "layer": "core", "tech": "BullMQ workers", "summary": "Runs slow or retryable work outside the request: emails, webhooks, stock sync.", "paths": ["services/api/src/jobs"] },
+    { "id": "db", "name": "PostgreSQL", "layer": "core", "tech": "Prisma", "summary": "System of record for products, carts, orders and payments.", "paths": ["services/api/prisma/schema.prisma"] },
+    { "id": "cache", "name": "Redis", "layer": "core", "tech": "cache + queue broker", "summary": "Caches catalog reads and stores queued jobs.", "paths": ["services/api/src/lib/redis.ts"] },
+    { "id": "catalog", "name": "Catalog", "layer": "feature", "tech": "catalog module", "summary": "Products, variants, prices and search.", "paths": ["services/api/src/modules/catalog"] },
+    { "id": "cart", "name": "Cart", "layer": "feature", "tech": "cart module", "summary": "Builds the cart, applies discounts and computes totals.", "paths": ["services/api/src/modules/cart"] },
+    { "id": "orders", "name": "Orders", "layer": "feature", "tech": "orders module", "summary": "Creates orders and moves them through paid, packed, shipped and refunded.", "paths": ["services/api/src/modules/orders"] },
+    { "id": "payments", "name": "Payments", "layer": "feature", "tech": "payments module", "summary": "Creates Stripe payment intents, handles Stripe webhooks and keeps the payment ledger.", "paths": ["services/api/src/modules/payments"] },
+    { "id": "inventory", "name": "Inventory", "layer": "feature", "tech": "inventory module", "summary": "Reserves and releases stock per variant.", "paths": ["services/api/src/modules/inventory"] },
+    { "id": "notifications", "name": "Notifications", "layer": "feature", "tech": "notifications module", "summary": "Chooses which emails to send and renders them from templates.", "paths": ["services/api/src/modules/notifications"] },
+    { "id": "stripe", "name": "Stripe", "layer": "external", "tech": "payments", "summary": "Card payments and refunds. Reports results back by signed webhook." },
+    { "id": "email", "name": "Postmark", "layer": "external", "tech": "email delivery", "summary": "Delivers transactional email." }
+  ],
+  "flows": [
+    {
+      "id": "checkout",
+      "name": "Customer checks out",
+      "summary": "From pressing Pay to a confirmed, paid order.",
+      "steps": [
+        { "module": "storefront", "action": "The customer presses Pay on the checkout page; CheckoutForm submits the cart id.", "payload": "POST /api/orders", "code": ["apps/storefront/src/app/checkout/CheckoutForm.tsx:58"] },
+        { "module": "api", "action": "The orders route validates the body against CreateOrderSchema.", "payload": "CreateOrderInput", "code": ["services/api/src/routes/orders.ts:21"] },
+        { "module": "auth", "action": "requireUser() verifies the session JWT and loads the customer.", "payload": "customer", "code": ["services/api/src/auth/requireUser.ts:12"] },
+        { "module": "cart", "action": "CartService.price() recomputes totals server-side so the client cannot change prices.", "payload": "priced cart", "code": ["services/api/src/modules/cart/service.ts:88"] },
+        { "module": "inventory", "action": "InventoryService.reserve() holds stock for 15 minutes.", "payload": "reservation", "code": ["services/api/src/modules/inventory/service.ts:34"] },
+        { "module": "orders", "action": "OrderService.create() writes the order in status pending_payment.", "payload": "Order (pending)", "code": ["services/api/src/modules/orders/service.ts:41"] },
+        { "module": "payments", "action": "PaymentService.createIntent() creates a Stripe PaymentIntent for the order total.", "payload": "client_secret", "code": ["services/api/src/modules/payments/service.ts:27"] },
+        { "module": "stripe", "action": "The customer confirms the card in Stripe Elements; card data never reaches our servers.", "payload": "payment_intent.succeeded" },
+        { "module": "payments", "action": "The webhook handler verifies the Stripe signature and records the payment.", "payload": "POST /api/webhooks/stripe", "code": ["services/api/src/modules/payments/webhook.ts:19"] },
+        { "module": "db", "action": "The order moves to paid and the payment row is written in one transaction.", "payload": "Order (paid), Payment" },
+        { "module": "queue", "action": "An order-confirmation job is queued so the webhook returns fast.", "payload": "job: order.confirmed" },
+        { "module": "notifications", "action": "The worker renders the order confirmation template.", "payload": "email", "code": ["services/api/src/modules/notifications/templates/order-confirmed.tsx"] },
+        { "module": "email", "action": "Postmark delivers the confirmation email." }
+      ]
+    },
+    {
+      "id": "browse-catalog",
+      "name": "Customer browses products",
+      "summary": "A cached catalog read.",
+      "steps": [
+        { "module": "storefront", "action": "The category page is rendered on the server and asks for products.", "payload": "GET /api/products?category=shoes", "code": ["apps/storefront/src/app/c/[slug]/page.tsx:14"] },
+        { "module": "api", "action": "The products route parses filters and pagination.", "code": ["services/api/src/routes/products.ts:9"] },
+        { "module": "catalog", "action": "CatalogService.list() builds the query and the cache key.", "payload": "cache key", "code": ["services/api/src/modules/catalog/service.ts:22"] },
+        { "module": "cache", "action": "Redis is checked first; a hit returns immediately.", "payload": "cached page or miss" },
+        { "module": "db", "action": "On a miss, products and variants are read and the result is cached for 60 seconds.", "payload": "products" },
+        { "module": "storefront", "action": "The page renders the product grid." }
+      ]
+    },
+    {
+      "id": "refund",
+      "name": "Staff refunds an order",
+      "summary": "A support agent issues a full refund from the admin console.",
+      "steps": [
+        { "module": "admin", "action": "A support agent opens the order and presses Refund.", "payload": "POST /api/admin/orders/:id/refund", "code": ["apps/admin/src/pages/orders/OrderDetail.tsx:120"] },
+        { "module": "api", "action": "The admin route validates the request." },
+        { "module": "auth", "action": "requireRole('support') rejects callers without the support role.", "payload": "role check", "code": ["services/api/src/auth/requireRole.ts:8"] },
+        { "module": "orders", "action": "OrderService.refund() checks the order is paid and not already refunded.", "code": ["services/api/src/modules/orders/service.ts:140"] },
+        { "module": "payments", "action": "PaymentService.refund() asks Stripe for the refund with an idempotency key.", "payload": "refund request" },
+        { "module": "stripe", "action": "Stripe refunds the card and sends charge.refunded.", "payload": "charge.refunded" },
+        { "module": "inventory", "action": "Reserved stock is released back to sale." },
+        { "module": "db", "action": "Order moves to refunded; a negative payment row is recorded.", "payload": "Order (refunded)" },
+        { "module": "queue", "action": "A refund email job is queued.", "payload": "job: order.refunded" },
+        { "module": "email", "action": "The customer receives the refund confirmation." }
+      ]
+    }
+  ]
+}

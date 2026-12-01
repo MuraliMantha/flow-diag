@@ -1,0 +1,50 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: ${{ matrix.os }} / node ${{ matrix.node }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+        node: [20, 22, 24]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+          cache: npm
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm test
+      - run: npm run build
+      - name: Validate the example map with the built CLI
+        run: node dist/cli.js validate examples/shop/.flow-diag/map.json
+
+  plugin-runtime:
+    name: Plugin runtime is up to date
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm run build:plugin
+      - name: Fail if the committed runtime differs from a fresh build
+        run: |
+          if [ -n "$(git status --porcelain plugin/flow-diag)" ]; then
+            git status --porcelain plugin/flow-diag
+            echo "::error::plugin/flow-diag is stale. Run 'npm run build:plugin' and commit the result."
+            exit 1
+          fi

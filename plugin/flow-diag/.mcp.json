@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "flow-diag": {
+      "command": "node",
+      "args": ["${CLAUDE_PLUGIN_ROOT}/runtime/cli.js", "mcp"],
+      "env": {
+        "FLOW_DIAG_PROJECT_DIR": "${CLAUDE_PROJECT_DIR}"
+      }
+    }
+  }
+}
