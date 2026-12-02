@@ -11,6 +11,10 @@
     "developer-tools"
   ],
   "license": "MIT",
+  "homepage": "https://github.com/MuraliMantha/flow-diag#readme",
+  "bugs": {
+    "url": "https://github.com/MuraliMantha/flow-diag/issues"
+  },
   "repository": {
     "type": "git",
     "url": "git+https://github.com/MuraliMantha/flow-diag.git"
@@ -36,13 +40,11 @@
     "build:plugin": "npm run build && node scripts/sync-plugin.mjs",
     "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p ui/tsconfig.json --noEmit",
     "test": "tsx --test \"test/**/*.test.ts\"",
-    "check": "npm run typecheck && npm test && npm run build"
-  },
-  "dependencies": {
-    "@modelcontextprotocol/sdk": "^1.32.2",
-    "zod": "^4.6.7"
+    "check": "npm run typecheck && npm test && npm run build",
+    "prepublishOnly": "npm run check"
   },
   "devDependencies": {
+    "@modelcontextprotocol/sdk": "^1.32.2",
     "@types/node": "^24.0.0",
     "@types/react": "^19.3.3",
     "@types/react-dom": "^19.3.0",
@@ -52,6 +54,7 @@
     "react-dom": "^19.3.1",
     "tsx": "^4.23.15",
     "typescript": "^5.9.3",
-    "vite": "^8.4.0"
+    "vite": "^8.4.0",
+    "zod": "^4.6.7"
   }
 }
