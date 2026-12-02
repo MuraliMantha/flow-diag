@@ -61,9 +61,49 @@ export const stepSchema = z.object({
 export const flowSchema = z.object({
   id: idSchema.describe("Stable id, e.g. 'subscribe-to-plan'."),
   name: z.string().trim().min(1).max(80).describe("A user-facing journey, e.g. 'Learner subscribes to a plan'."),
+  area: z
+    .string()
+    .trim()
+    .min(1)
+    .max(40)
+    .optional()
+    .describe("Feature area this journey belongs to, e.g. 'Billing' or 'Courses'. The viewer groups journeys by area."),
   summary: z.string().trim().max(400).optional(),
   steps: z.array(stepSchema).min(2).max(60),
 });
+
+export const INVENTORY_KINDS = [
+  "page",
+  "endpoint",
+  "task",
+  "schedule",
+  "webhook",
+  "consumer",
+  "command",
+  "signal",
+  "other",
+] as const;
+export type InventoryKind = (typeof INVENTORY_KINDS)[number];
+
+export const inventoryEntrySchema = z.object({
+  kind: z
+    .enum(INVENTORY_KINDS)
+    .describe(
+      "page = a UI route/screen; endpoint = an API route; task = a background job; schedule = a periodic job; webhook = an inbound callback from a third party; consumer = a websocket/queue consumer; command = a CLI/management command; signal = an event handler; other = anything else a journey can start from.",
+    ),
+  name: z
+    .string()
+    .trim()
+    .min(1)
+    .max(160)
+    .describe("How developers refer to it, e.g. 'POST /api/v1/billing/checkout/', '/courses/[slug]', 'send_invoice_email'."),
+  area: z.string().trim().min(1).max(40).optional().describe("Feature area, matching the journeys' area."),
+  code: codeRef.optional().describe("Where it is defined, e.g. 'apps/billing/urls.py:14'."),
+  flows: z.array(idSchema).max(50).optional().describe("Ids of the journeys that cover it. Empty = not covered yet."),
+});
+
+/** Inventory entries are identified by kind + name. */
+export const inventoryKey = (e: { kind: string; name: string }) => `${e.kind} ${e.name.trim().toLowerCase()}`;
 
 /** Shape only. Use `validateMap` for the cross-reference checks. */
 export const mapShape = z.object({
@@ -73,7 +113,12 @@ export const mapShape = z.object({
     description: z.string().trim().max(400).optional(),
   }),
   modules: z.array(moduleSchema).min(1).max(200),
-  flows: z.array(flowSchema).max(100).default([]),
+  flows: z.array(flowSchema).max(300).default([]),
+  inventory: z
+    .array(inventoryEntrySchema)
+    .max(2000)
+    .optional()
+    .describe("Everything in the code a journey can start from. Used to measure and resume coverage."),
   generatedAt: z.string().max(40).optional(),
   generator: z.string().max(80).optional(),
 });
@@ -82,6 +127,7 @@ export type FlowMap = z.output<typeof mapShape>;
 export type MapModule = z.output<typeof moduleSchema>;
 export type MapFlow = z.output<typeof flowSchema>;
 export type MapStep = z.output<typeof stepSchema>;
+export type InventoryEntry = z.output<typeof inventoryEntrySchema>;
 
 export type ValidationResult =
   | { ok: true; map: FlowMap }
@@ -112,7 +158,44 @@ export function crossReferenceErrors(map: FlowMap): string[] {
       }
     });
   });
+  const entryKeys = new Set<string>();
+  (map.inventory ?? []).forEach((e, i) => {
+    const key = inventoryKey(e);
+    if (entryKeys.has(key)) errors.push(`inventory[${i}]: duplicate entry ${e.kind} '${e.name}'`);
+    entryKeys.add(key);
+    (e.flows ?? []).forEach((id, j) => {
+      if (!flowIds.has(id)) errors.push(`inventory[${i}].flows[${j}]: no flow with id '${id}'`);
+    });
+  });
   return errors;
+}
+
+export interface Coverage {
+  total: number;
+  covered: number;
+  areas: Array<{ area: string; total: number; covered: number }>;
+  uncovered: InventoryEntry[];
+}
+
+/** How much of the inventory is covered by at least one journey. */
+export function coverage(map: Pick<FlowMap, "inventory">): Coverage {
+  const entries = map.inventory ?? [];
+  const byArea = new Map<string, { total: number; covered: number }>();
+  const uncovered: InventoryEntry[] = [];
+  for (const e of entries) {
+    const area = e.area ?? "Other";
+    const row = byArea.get(area) ?? { total: 0, covered: 0 };
+    row.total += 1;
+    if ((e.flows ?? []).length > 0) row.covered += 1;
+    else uncovered.push(e);
+    byArea.set(area, row);
+  }
+  return {
+    total: entries.length,
+    covered: entries.length - uncovered.length,
+    areas: [...byArea].map(([area, row]) => ({ area, ...row })).sort((a, b) => a.area.localeCompare(b.area)),
+    uncovered,
+  };
 }
 
 export function validateMap(input: unknown): ValidationResult {

@@ -55,6 +55,7 @@ Up to 200 modules. The viewer lays them out automatically, so maps never contain
 | --- | --- | --- |
 | `id` | yes | Same rules as module ids. Unique. |
 | `name` | yes | A journey in user terms. |
+| `area` | no | Feature area, e.g. `Billing`. The viewer groups journeys by area. |
 | `summary` | no | One line. |
 | `steps` | yes | 2-60 steps, in order. |
 
@@ -67,4 +68,20 @@ Each step:
 | `payload` | no | What is handed to the next step: an endpoint, event, task, model or message. Shown on the map marker. |
 | `code` | no | Up to 10 references, `path`, `path:line` or `path:start-end`, relative to the project root. |
 
-Up to 100 flows. `generatedAt` and `generator` are filled in by flow-diag when it saves.
+Up to 300 flows.
+
+## Inventory
+
+Optional. Everything in the code a journey can start from, so coverage can be measured and a mapping run can resume.
+
+| Field | Required | Notes |
+| --- | --- | --- |
+| `kind` | yes | `page`, `endpoint`, `task`, `schedule`, `webhook`, `consumer`, `command`, `signal` or `other`. |
+| `name` | yes | How developers refer to it, e.g. `POST /api/v1/billing/checkout/`. `kind` + `name` (case-insensitive) is unique. |
+| `area` | no | Feature area, matching the journeys' `area`. |
+| `code` | no | Where it is defined, e.g. `apps/billing/urls.py:14`. |
+| `flows` | no | Ids of the journeys that cover it. Empty or missing means not covered yet. |
+
+Up to 2000 entries. An entry is covered when at least one journey lists it.
+
+`generatedAt` and `generator` are filled in by flow-diag when it saves.

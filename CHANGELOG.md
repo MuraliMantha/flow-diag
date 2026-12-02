@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.2.0
+
+Map everything, not a starter set.
+
+- `/flow-diag:map` and the `map_project` prompt now map the whole project: the agent inventories every page, endpoint, background job, schedule, webhook, consumer, command and signal, then traces journeys area by area until each is covered.
+- New MCP tools: `save_inventory` (record entry points by area) and `get_coverage` (covered/total per area and what is left). `save_flow` takes `covers` to mark entries as covered. Runs resume where the last one stopped.
+- Map format: optional `inventory`, optional journey `area`, up to 300 journeys.
+- Viewer: journeys grouped by area (collapsible), search matches areas, coverage shown in the overview.
+- `get_map` leaves the inventory out by default to keep responses small; `save_map` keeps the saved inventory when the caller leaves it out.
+
 ## 0.1.0
 
 First release.

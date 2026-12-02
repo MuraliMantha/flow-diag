@@ -1,6 +1,6 @@
 {
   "name": "flow-diag",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "See how your app actually works: an interactive module map with step-by-step request walkthroughs, written by your AI coding agent and viewed in your browser.",
   "keywords": [
     "architecture",

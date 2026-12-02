@@ -39,9 +39,16 @@ after(async () => {
 });
 
 describe("MCP server", () => {
-  it("lists the four tools and the prompt", async () => {
+  it("lists the tools and the prompt", async () => {
     const { tools } = await client.listTools();
-    assert.deepEqual(tools.map((t) => t.name).sort(), ["get_map", "open_map", "save_flow", "save_map"]);
+    assert.deepEqual(tools.map((t) => t.name).sort(), [
+      "get_coverage",
+      "get_map",
+      "open_map",
+      "save_flow",
+      "save_inventory",
+      "save_map",
+    ]);
     const { prompts } = await client.listPrompts();
     assert.ok(prompts.some((p) => p.name === "map_project"));
   });
@@ -92,5 +99,85 @@ describe("MCP server", () => {
     assert.ok(saved.status === "ok");
     assert.equal(saved.map.flows.length, 2);
     assert.equal(saved.map.modules.length, 7);
+  });
+
+  it("tracks coverage: inventory, covering journeys, resume list", async () => {
+    const inv = (await client.callTool({
+      name: "save_inventory",
+      arguments: {
+        entries: [
+          { kind: "endpoint", name: "POST /api/orders", area: "Checkout", code: "server/routes.ts:10" },
+          { kind: "endpoint", name: "POST /api/refunds", area: "Support" },
+          { kind: "webhook", name: "POST /webhooks/stripe", area: "Checkout" },
+        ],
+      },
+    })) as TextResult;
+    assert.notEqual(inv.isError, true, textOf(inv));
+    assert.match(textOf(inv), /3 added/);
+
+    let cov = textOf(await client.callTool({ name: "get_coverage", arguments: {} }));
+    assert.match(cov, /Coverage: 0\/3/);
+    assert.match(cov, /webhook POST \/webhooks\/stripe/);
+
+    const flow = {
+      id: "stripe-webhook",
+      name: "Stripe confirms a payment",
+      area: "Checkout",
+      steps: [
+        { module: "stripe", action: "Stripe sends payment_intent.succeeded." },
+        { module: "orders", action: "Order marked paid." },
+      ],
+    };
+    const saved = textOf(
+      await client.callTool({
+        name: "save_flow",
+        arguments: { flow, covers: ["post /webhooks/stripe", "POST /api/orders", "GET /nope"] },
+      }),
+    );
+    assert.match(saved, /coverage 2\/3/);
+    assert.match(saved, /Not in the inventory.*GET \/nope/);
+
+    cov = textOf(await client.callTool({ name: "get_coverage", arguments: {} }));
+    assert.match(cov, /Checkout: 2\/2 \(done\)/);
+    assert.match(cov, /Support: 0\/1/);
+
+    // Re-scanning an area keeps coverage for entries that are still there and drops the rest.
+    await client.callTool({
+      name: "save_inventory",
+      arguments: {
+        entries: [{ kind: "endpoint", name: "POST /api/orders", area: "Checkout" }],
+        replace_area: "Checkout",
+      },
+    });
+    const after = await readMap(project);
+    assert.ok(after.status === "ok");
+    assert.deepEqual(
+      after.map.inventory?.map((e) => [e.name, e.flows ?? []]),
+      [
+        ["POST /api/orders", ["stripe-webhook"]],
+        ["POST /api/refunds", []],
+      ],
+    );
+  });
+
+  it("keeps the inventory when save_map leaves it out, dropping links to removed journeys", async () => {
+    const current = await readMap(project);
+    assert.ok(current.status === "ok");
+    const { inventory: _i, ...withoutInventory } = current.map;
+    const map = { ...withoutInventory, flows: withoutInventory.flows.filter((f) => f.id !== "stripe-webhook") };
+    const result = (await client.callTool({ name: "save_map", arguments: { map } })) as TextResult;
+    assert.notEqual(result.isError, true, textOf(result));
+    const after = await readMap(project);
+    assert.ok(after.status === "ok");
+    assert.equal(after.map.inventory?.length, 2);
+    assert.deepEqual(after.map.inventory?.[0]?.flows, []);
+  });
+
+  it("leaves the inventory out of get_map unless asked", async () => {
+    const plain = textOf(await client.callTool({ name: "get_map", arguments: {} }));
+    assert.match(plain, /Inventory: 2 entries \(omitted/);
+    assert.doesNotMatch(plain, /"inventory"/);
+    const full = textOf(await client.callTool({ name: "get_map", arguments: { include_inventory: true } }));
+    assert.match(full, /"inventory"/);
   });
 });

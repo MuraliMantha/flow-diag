@@ -7,6 +7,7 @@ Your AI coding agent (Claude Code, Codex, Cursor or any MCP client) reads the co
 - **Module map** grouped by layer, generated from the code rather than drawn by hand.
 - **Journeys** you can play, pause and step through. Each step names the module, what it does, what it passes on, and links to the code (opens in VS Code).
 - **Module details**: what each module does, where its code lives, what it talks to and which journeys use it.
+- **Complete coverage**: the agent first inventories every page, endpoint, background job, webhook and consumer in the code, then traces journeys until each one is covered. The viewer shows coverage per area, and a stopped run resumes where it left off.
 - **Live**: the open tab updates the moment the agent saves, and jumps to whatever the agent asks it to show.
 - **Local and private**: the viewer listens on `127.0.0.1` only, makes no network calls and never sends your code anywhere. The only thing that reads your code is the agent you already use.
 
@@ -24,7 +25,7 @@ Requirements: Node.js 20 or newer.
 Restart Claude Code, then in any project:
 
 ```text
-/flow-diag:map                 map the whole project
+/flow-diag:map                 map the whole project (run again to resume)
 /flow-diag:map billing         map or refresh one area
 /flow-diag:open checkout       open the map at a journey
 ```
@@ -33,23 +34,14 @@ You can also just ask: "show me how the checkout flow works".
 
 ### Codex, Cursor, VS Code and other MCP clients
 
-Clone and build once:
-
-```bash
-git clone https://github.com/MuraliMantha/flow-diag.git
-cd flow-diag
-npm install
-npm run build
-```
-
-Then register the MCP server with your client using the absolute path to `dist/cli.js`. See [docs/clients.md](docs/clients.md) for the exact config for each client. Then ask your agent: "map this project with flow-diag".
+Register the MCP server with your client. The command is `npx -y flow-diag mcp`; see [docs/clients.md](docs/clients.md) for the exact config for each client. Then ask your agent: "map this project with flow-diag", or use the `map_project` prompt.
 
 ### Just the viewer
 
 To open a map someone committed to a repo, no AI needed:
 
 ```bash
-node /path/to/flow-diag/dist/cli.js            # run inside the project folder
+npx flow-diag            # run inside the project folder
 ```
 
 ## How it works
@@ -60,7 +52,11 @@ your agent ──MCP──► flow-diag mcp ──writes──► <project>/.flo
                           └──starts/focuses──► viewer (127.0.0.1:4319) ◄── browser
 ```
 
-1. The MCP server gives the agent four tools: `get_map`, `save_map`, `save_flow` and `open_map`, plus a `map_project` prompt with mapping guidance.
+1. The MCP server gives the agent six tools and a `map_project` prompt that tells it how to map a project completely:
+   - `get_coverage` says what is already mapped and what is left, so every run resumes instead of starting over.
+   - `save_inventory` records every entry point the agent finds in the code (pages, endpoints, tasks, schedules, webhooks, consumers, commands, signals), grouped by area.
+   - `save_map` saves the modules; `save_flow` saves one traced journey at a time and marks the inventory entries it `covers`.
+   - `get_map` reads the map; `open_map` shows it.
 2. `save_map` validates the map (unique ids, every step points at a real module) and writes it atomically. Invalid maps are rejected with precise errors so the agent can fix them.
 3. `open_map` starts the viewer if it is not running (it keeps running after the agent session ends), focuses the open tab on the requested journey, or opens a new tab if none is connected.
 4. One viewer serves all your projects; switch between them in the top bar.

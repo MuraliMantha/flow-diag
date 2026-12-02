@@ -1,6 +1,6 @@
 {
   "name": "flow-diag",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Map your project's architecture and walk requests through its real modules in an interactive browser view.",
   "author": {
     "name": "MuraliMantha"
@@ -8,5 +8,10 @@
   "homepage": "https://github.com/MuraliMantha/flow-diag",
   "repository": "https://github.com/MuraliMantha/flow-diag",
   "license": "MIT",
-  "keywords": ["architecture", "diagram", "onboarding", "mcp"]
+  "keywords": [
+    "architecture",
+    "diagram",
+    "onboarding",
+    "mcp"
+  ]
 }
