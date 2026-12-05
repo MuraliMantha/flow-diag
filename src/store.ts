@@ -2,7 +2,10 @@ import { createHash } from "node:crypto";
 import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { nameErrors } from "./shared/errors.js";
+import { migrateV1, type MigrationReport } from "./shared/migrate.js";
 import { SCHEMA_VERSION, validateMap, type FlowMap, type ValidationResult } from "./shared/schema.js";
+import { validateMap as validateMapV1 } from "./shared/schema-v1.js";
 
 export const MAP_DIR = ".flow-diag";
 export const MAP_FILE = "map.json";
@@ -57,7 +60,49 @@ export async function resolveProjectRoot(explicit?: string): Promise<string> {
 export type ReadResult =
   | { status: "missing"; file: string }
   | { status: "invalid"; file: string; errors: string[] }
-  | { status: "ok"; file: string; map: FlowMap; modifiedAt: string };
+  | {
+      status: "ok";
+      file: string;
+      map: FlowMap;
+      modifiedAt: string;
+      /** Set when the file is in an older format and was upgraded in memory. */
+      migrated?: MigrationReport;
+    };
+
+/**
+ * Parse a map in any supported format. v1 maps are validated with the v1
+ * rules and upgraded to v2 in memory; the file is only rewritten when a tool
+ * saves.
+ */
+export function parseMap(
+  json: unknown,
+): { ok: true; map: FlowMap; migrated?: MigrationReport } | { ok: false; errors: string[] } {
+  const version = json && typeof json === "object" ? (json as { schemaVersion?: unknown }).schemaVersion : undefined;
+  if (version === 1) {
+    const v1 = validateMapV1(json);
+    if (!v1.ok) return { ok: false, errors: v1.errors.map((e) => `(format v1) ${e}`) };
+    const { map, report } = migrateV1(v1.map);
+    const check = validateMap(map);
+    if (!check.ok) return { ok: false, errors: check.errors.map((e) => `(after upgrading from v1) ${e}`) };
+    return { ok: true, map: check.map, migrated: report };
+  }
+  if (version !== SCHEMA_VERSION) {
+    return { ok: false, errors: [`schemaVersion: expected 1 or ${SCHEMA_VERSION}, got ${JSON.stringify(version)}`] };
+  }
+  const result = validateMap(json);
+  return result.ok ? result : { ok: false, errors: nameErrors(json, result.errors) };
+}
+
+/** The map's content without the save stamps, for change detection. */
+function contentKey(map: FlowMap): string {
+  const { generatedAt: _g, generator: _w, ...rest } = map;
+  return JSON.stringify(rest);
+}
+
+/** Serialise exactly as stored, so a save → read round trip is byte-stable. */
+export function serialiseMap(map: FlowMap): string {
+  return `${JSON.stringify(map, null, 2)}\n`;
+}
 
 export async function readMap(projectRoot: string): Promise<ReadResult> {
   const file = mapPath(projectRoot);
@@ -77,10 +122,9 @@ export async function readMap(projectRoot: string): Promise<ReadResult> {
   } catch (err) {
     return { status: "invalid", file, errors: [`map.json is not valid JSON: ${(err as Error).message}`] };
   }
-  const result = validateMap(json);
-  return result.ok
-    ? { status: "ok", file, map: result.map, modifiedAt }
-    : { status: "invalid", file, errors: result.errors };
+  const result = parseMap(json);
+  if (!result.ok) return { status: "invalid", file, errors: result.errors };
+  return { status: "ok", file, map: result.map, modifiedAt, ...(result.migrated ? { migrated: result.migrated } : {}) };
 }
 
 /** Write a file so readers never see a half-written version. */
@@ -104,21 +148,28 @@ export async function writeMap(
   projectRoot: string,
   input: unknown,
   generator?: string,
-): Promise<ValidationResult & { file: string }> {
+): Promise<ValidationResult & { file: string; changed?: boolean }> {
   const file = mapPath(projectRoot);
   const withVersion =
     input && typeof input === "object" && !("schemaVersion" in input)
       ? { schemaVersion: SCHEMA_VERSION, ...(input as object) }
       : input;
   const result = validateMap(withVersion);
-  if (!result.ok) return { ...result, file };
+  if (!result.ok) return { ok: false, errors: nameErrors(withVersion, result.errors), file };
+
+  // An identical save leaves the file alone, so maps diff cleanly in git.
+  const current = await readMap(projectRoot).catch(() => null);
+  if (current?.status === "ok" && !current.migrated && contentKey(current.map) === contentKey(result.map)) {
+    return { ok: true, map: current.map, file, changed: false };
+  }
+  const { generatedAt: _g, generator: _w, ...content } = result.map;
   const map: FlowMap = {
-    ...result.map,
+    ...content,
     generatedAt: new Date().toISOString(),
     ...(generator ? { generator } : {}),
   };
-  await writeAtomic(file, `${JSON.stringify(map, null, 2)}\n`);
-  return { ok: true, map, file };
+  await writeAtomic(file, serialiseMap(map));
+  return { ok: true, map, file, changed: true };
 }
 
 export interface ProjectEntry {

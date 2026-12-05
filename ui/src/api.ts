@@ -28,6 +28,9 @@ export interface FocusEvent {
   projectId: string;
   flowId?: string;
   moduleId?: string;
+  view?: "architecture" | "process" | "trace";
+  id?: string;
+  level?: number;
 }
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
@@ -39,9 +42,33 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
 
 export const api = {
   projects: () => request<{ projects: ProjectSummary[] }>("/api/projects").then((r) => r.projects),
+  /** The map in format v2 (the server upgrades older files when it reads them). */
   map: (id: string) => request<MapResponse>(`/api/map/${encodeURIComponent(id)}`),
   forget: (id: string) => request<{ ok: true }>(`/api/projects/${encodeURIComponent(id)}`, { method: "DELETE" }),
+  /** Code references that no longer match the code (checked by the server, cached for a minute). */
+  refs: (id: string) => request<RefReport>(`/api/refs/${encodeURIComponent(id)}`),
+  /** An older map to compare with: the committed one, or a file the user picked. */
+  compare: (id: string, body: { source: "git"; ref?: string } | { source: "file"; name: string; content: string }) =>
+    request<{ label: string; before: FlowMap }>(`/api/compare/${encodeURIComponent(id)}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    }),
 };
+
+export interface StaleRef {
+  where: string;
+  ref: string;
+  problem: string;
+  suggestion?: string;
+}
+
+export interface RefReport {
+  checked: number;
+  stale: StaleRef[];
+  /** No referenced file exists here: the map is being viewed without its code. */
+  noSource: boolean;
+}
 
 export type LinkState = "connecting" | "live" | "offline";
 

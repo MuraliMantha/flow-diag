@@ -1,76 +1,179 @@
 {
-  "schemaVersion": 1,
+  "schemaVersion": 2,
   "project": {
     "name": "Example Shop",
-    "description": "A sample online store (Next.js storefront, Node API, Postgres, Redis queue, Stripe). Use it to try flow-diag."
+    "description": "A sample online store (Next.js storefront, Fastify API, BullMQ worker, Postgres, Redis, Stripe). Use it to try flow-diag."
   },
-  "modules": [
-    { "id": "storefront", "name": "Storefront", "layer": "frontend", "tech": "Next.js", "summary": "The customer-facing site: catalog, cart, checkout and order history.", "paths": ["apps/storefront/src/app"] },
-    { "id": "admin", "name": "Admin console", "layer": "frontend", "tech": "React + Vite", "summary": "Back office for staff: products, orders, refunds and reports.", "paths": ["apps/admin/src"] },
-    { "id": "api", "name": "API layer", "layer": "core", "tech": "Fastify /api", "summary": "Routes every HTTP request, validates input with zod and wraps responses in a standard envelope.", "paths": ["services/api/src/routes", "services/api/src/plugins"] },
-    { "id": "auth", "name": "Auth & roles", "layer": "core", "tech": "JWT + RBAC", "summary": "Verifies the session token and checks the caller's role before a route runs.", "paths": ["services/api/src/auth"] },
-    { "id": "queue", "name": "Job queue", "layer": "core", "tech": "BullMQ workers", "summary": "Runs slow or retryable work outside the request: emails, webhooks, stock sync.", "paths": ["services/api/src/jobs"] },
-    { "id": "db", "name": "PostgreSQL", "layer": "core", "tech": "Prisma", "summary": "System of record for products, carts, orders and payments.", "paths": ["services/api/prisma/schema.prisma"] },
-    { "id": "cache", "name": "Redis", "layer": "core", "tech": "cache + queue broker", "summary": "Caches catalog reads and stores queued jobs.", "paths": ["services/api/src/lib/redis.ts"] },
-    { "id": "catalog", "name": "Catalog", "layer": "feature", "tech": "catalog module", "summary": "Products, variants, prices and search.", "paths": ["services/api/src/modules/catalog"] },
-    { "id": "cart", "name": "Cart", "layer": "feature", "tech": "cart module", "summary": "Builds the cart, applies discounts and computes totals.", "paths": ["services/api/src/modules/cart"] },
-    { "id": "orders", "name": "Orders", "layer": "feature", "tech": "orders module", "summary": "Creates orders and moves them through paid, packed, shipped and refunded.", "paths": ["services/api/src/modules/orders"] },
-    { "id": "payments", "name": "Payments", "layer": "feature", "tech": "payments module", "summary": "Creates Stripe payment intents, handles Stripe webhooks and keeps the payment ledger.", "paths": ["services/api/src/modules/payments"] },
-    { "id": "inventory", "name": "Inventory", "layer": "feature", "tech": "inventory module", "summary": "Reserves and releases stock per variant.", "paths": ["services/api/src/modules/inventory"] },
-    { "id": "notifications", "name": "Notifications", "layer": "feature", "tech": "notifications module", "summary": "Chooses which emails to send and renders them from templates.", "paths": ["services/api/src/modules/notifications"] },
-    { "id": "stripe", "name": "Stripe", "layer": "external", "tech": "payments", "summary": "Card payments and refunds. Reports results back by signed webhook." },
-    { "id": "email", "name": "Postmark", "layer": "external", "tech": "email delivery", "summary": "Delivers transactional email." }
+  "actors": [
+    { "id": "customer", "name": "Customer", "kind": "person", "summary": "Browses products, checks out and gets e-mails." },
+    { "id": "support", "name": "Support agent", "kind": "person", "summary": "Staff with the support role: handles orders and refunds in the admin console." },
+    { "id": "stripe-events", "name": "Stripe events", "kind": "external", "summary": "Stripe calling the webhook when a payment changes." }
   ],
-  "flows": [
+  "containers": [
+    { "id": "storefront", "name": "Storefront", "kind": "frontend", "tech": "Next.js", "summary": "The customer-facing site: catalog, cart, checkout and order history.", "paths": ["apps/storefront/src/app"] },
+    { "id": "admin", "name": "Admin console", "kind": "frontend", "tech": "React + Vite", "summary": "Back office for staff: products, orders, refunds and reports.", "paths": ["apps/admin/src"] },
+    { "id": "api", "name": "API", "kind": "service", "tech": "Fastify", "summary": "Routes every HTTP request, validates input with zod and wraps responses in a standard envelope.", "paths": ["services/api/src/routes", "services/api/src/plugins"] },
+    { "id": "worker", "name": "Job worker", "kind": "worker", "tech": "BullMQ", "summary": "Runs slow or retryable work outside the request: e-mails, webhooks, stock sync.", "paths": ["services/api/src/jobs"] },
+    { "id": "postgres", "name": "PostgreSQL", "kind": "database", "tech": "Prisma", "summary": "System of record for products, carts, orders and payments.", "paths": ["services/api/prisma/schema.prisma"] },
+    { "id": "redis", "name": "Redis", "kind": "cache", "tech": "cache + queue broker", "summary": "Caches catalog reads and stores queued jobs.", "paths": ["services/api/src/lib/redis.ts"] },
+    { "id": "stripe", "name": "Stripe", "kind": "external", "tech": "payments", "summary": "Card payments and refunds. Reports results back by signed webhook." },
+    { "id": "postmark", "name": "Postmark", "kind": "external", "tech": "e-mail delivery", "summary": "Delivers transactional e-mail." }
+  ],
+  "domains": [
+    { "id": "catalogue", "name": "Catalogue & Stock", "summary": "What is for sale and how much of it: catalog and inventory belong together because every product read shows stock.", "containers": ["api"] },
+    { "id": "ordering", "name": "Ordering & Payments", "summary": "Cart, orders and payments: one checkout touches all three, and refunds reverse them together.", "containers": ["api"] },
+    { "id": "identity", "name": "Identity & Access", "summary": "Sessions and staff roles.", "containers": ["api"] },
+    { "id": "communication", "name": "Communication", "summary": "E-mails to customers.", "containers": ["worker"] }
+  ],
+  "modules": [
+    { "id": "catalog", "name": "Catalog", "domain": "catalogue", "container": "api", "summary": "Products, variants, prices and search.", "paths": ["services/api/src/modules/catalog"] },
+    { "id": "inventory", "name": "Inventory", "domain": "catalogue", "container": "api", "summary": "Reserves and releases stock per variant.", "paths": ["services/api/src/modules/inventory"] },
+    { "id": "cart", "name": "Cart", "domain": "ordering", "container": "api", "summary": "Builds the cart, applies discounts and computes totals.", "paths": ["services/api/src/modules/cart"] },
+    { "id": "orders", "name": "Orders", "domain": "ordering", "container": "api", "summary": "Creates orders and moves them through paid, packed, shipped and refunded.", "paths": ["services/api/src/modules/orders"] },
+    { "id": "payments", "name": "Payments", "domain": "ordering", "container": "api", "summary": "Creates Stripe payment intents, handles Stripe webhooks and keeps the payment ledger.", "paths": ["services/api/src/modules/payments"] },
+    { "id": "auth", "name": "Auth & roles", "domain": "identity", "container": "api", "summary": "Verifies the session token and checks the caller's role before a route runs.", "paths": ["services/api/src/auth"] },
+    { "id": "notifications", "name": "Notifications", "domain": "communication", "container": "worker", "summary": "Chooses which e-mails to send and renders them from templates.", "paths": ["services/api/src/modules/notifications"] }
+  ],
+  "edges": [],
+  "inventory": [
+    { "kind": "page", "name": "/c/[slug]", "area": "catalogue", "code": "apps/storefront/src/app/c/[slug]/page.tsx", "container": "storefront" },
+    { "kind": "endpoint", "name": "GET /api/products", "area": "catalogue", "code": "services/api/src/routes/products.ts:9", "container": "api", "module": "catalog" },
+    { "kind": "page", "name": "/checkout", "area": "ordering", "code": "apps/storefront/src/app/checkout/CheckoutForm.tsx", "container": "storefront" },
+    { "kind": "endpoint", "name": "POST /api/orders", "area": "ordering", "code": "services/api/src/routes/orders.ts:21", "container": "api", "module": "orders" },
+    { "kind": "webhook", "name": "POST /api/webhooks/stripe", "area": "ordering", "code": "services/api/src/modules/payments/webhook.ts:19", "container": "api", "module": "payments" },
+    { "kind": "page", "name": "admin /orders/:id", "area": "ordering", "code": "apps/admin/src/pages/orders/OrderDetail.tsx", "container": "admin" },
+    { "kind": "endpoint", "name": "POST /api/admin/orders/:id/refund", "area": "ordering", "container": "api", "module": "orders" },
+    { "kind": "task", "name": "order.confirmed", "area": "communication", "container": "worker", "module": "notifications" },
+    { "kind": "task", "name": "order.refunded", "area": "communication", "container": "worker", "module": "notifications" }
+  ],
+  "traces": [
     {
       "id": "checkout",
       "name": "Customer checks out",
-      "summary": "From pressing Pay to a confirmed, paid order.",
+      "area": "ordering",
+      "entry": { "kind": "endpoint", "name": "POST /api/orders" },
+      "covers": [{ "kind": "endpoint", "name": "POST /api/orders" }, { "kind": "page", "name": "/checkout" }],
       "steps": [
-        { "module": "storefront", "action": "The customer presses Pay on the checkout page; CheckoutForm submits the cart id.", "payload": "POST /api/orders", "code": ["apps/storefront/src/app/checkout/CheckoutForm.tsx:58"] },
-        { "module": "api", "action": "The orders route validates the body against CreateOrderSchema.", "payload": "CreateOrderInput", "code": ["services/api/src/routes/orders.ts:21"] },
-        { "module": "auth", "action": "requireUser() verifies the session JWT and loads the customer.", "payload": "customer", "code": ["services/api/src/auth/requireUser.ts:12"] },
-        { "module": "cart", "action": "CartService.price() recomputes totals server-side so the client cannot change prices.", "payload": "priced cart", "code": ["services/api/src/modules/cart/service.ts:88"] },
-        { "module": "inventory", "action": "InventoryService.reserve() holds stock for 15 minutes.", "payload": "reservation", "code": ["services/api/src/modules/inventory/service.ts:34"] },
-        { "module": "orders", "action": "OrderService.create() writes the order in status pending_payment.", "payload": "Order (pending)", "code": ["services/api/src/modules/orders/service.ts:41"] },
-        { "module": "payments", "action": "PaymentService.createIntent() creates a Stripe PaymentIntent for the order total.", "payload": "client_secret", "code": ["services/api/src/modules/payments/service.ts:27"] },
-        { "module": "stripe", "action": "The customer confirms the card in Stripe Elements; card data never reaches our servers.", "payload": "payment_intent.succeeded" },
-        { "module": "payments", "action": "The webhook handler verifies the Stripe signature and records the payment.", "payload": "POST /api/webhooks/stripe", "code": ["services/api/src/modules/payments/webhook.ts:19"] },
-        { "module": "db", "action": "The order moves to paid and the payment row is written in one transaction.", "payload": "Order (paid), Payment" },
-        { "module": "queue", "action": "An order-confirmation job is queued so the webhook returns fast.", "payload": "job: order.confirmed" },
-        { "module": "notifications", "action": "The worker renders the order confirmation template.", "payload": "email", "code": ["services/api/src/modules/notifications/templates/order-confirmed.tsx"] },
-        { "module": "email", "action": "Postmark delivers the confirmation email." }
+        { "from": "customer", "to": "storefront", "kind": "http", "async": false, "label": "Presses Pay", "action": "CheckoutForm submits the cart id.", "code": ["apps/storefront/src/app/checkout/CheckoutForm.tsx:58"], "confidence": "verified" },
+        { "from": "storefront", "to": "api", "kind": "http", "async": false, "label": "POST /api/orders", "action": "The orders route validates the body against CreateOrderSchema.", "code": ["services/api/src/routes/orders.ts:21"], "confidence": "verified", "returns": "client_secret" },
+        { "from": "api", "to": "auth", "kind": "call", "async": false, "label": "requireUser()", "action": "requireUser() verifies the session JWT and loads the customer.", "code": ["services/api/src/auth/requireUser.ts:12"], "confidence": "verified", "returns": "customer" },
+        { "from": "api", "to": "cart", "kind": "call", "async": false, "label": "CartService.price()", "action": "CartService.price() recomputes totals server-side so the client cannot change prices.", "code": ["services/api/src/modules/cart/service.ts:88"], "confidence": "verified", "returns": "priced cart" },
+        { "from": "api", "to": "inventory", "kind": "call", "async": false, "label": "InventoryService.reserve()", "action": "InventoryService.reserve() holds stock for 15 minutes.", "code": ["services/api/src/modules/inventory/service.ts:34"], "confidence": "verified", "returns": "reservation" },
+        { "from": "api", "to": "orders", "kind": "call", "async": false, "label": "OrderService.create()", "action": "OrderService.create() writes the order in status pending_payment.", "code": ["services/api/src/modules/orders/service.ts:41"], "confidence": "verified", "returns": "Order (pending)" },
+        { "from": "api", "to": "payments", "kind": "call", "async": false, "label": "PaymentService.createIntent()", "action": "PaymentService.createIntent() creates a Stripe PaymentIntent for the order total.", "code": ["services/api/src/modules/payments/service.ts:27"], "confidence": "verified", "returns": "client_secret" },
+        { "from": "payments", "to": "stripe", "kind": "http", "async": false, "label": "Create PaymentIntent", "action": "Stripe creates the PaymentIntent.", "confidence": "likely" },
+        { "from": "customer", "to": "stripe", "kind": "http", "async": false, "label": "Card details in Stripe Elements", "action": "The customer confirms the card in Stripe Elements; card data never reaches our servers.", "confidence": "likely" }
+      ]
+    },
+    {
+      "id": "stripe-payment-webhook",
+      "name": "Stripe confirms a payment",
+      "area": "ordering",
+      "entry": { "kind": "webhook", "name": "POST /api/webhooks/stripe" },
+      "covers": [{ "kind": "webhook", "name": "POST /api/webhooks/stripe" }, { "kind": "task", "name": "order.confirmed" }],
+      "steps": [
+        { "from": "stripe-events", "to": "payments", "kind": "webhook", "async": true, "label": "payment_intent.succeeded", "action": "The webhook handler verifies the Stripe signature and records the payment.", "code": ["services/api/src/modules/payments/webhook.ts:19"], "confidence": "verified" },
+        { "from": "payments", "to": "postgres", "kind": "db", "async": false, "label": "Order (paid), Payment", "action": "The order moves to paid and the payment row is written in one transaction.", "confidence": "likely" },
+        { "from": "payments", "to": "redis", "kind": "queue", "async": true, "label": "job: order.confirmed", "action": "An order-confirmation job is queued so the webhook returns fast.", "confidence": "likely" },
+        { "from": "redis", "to": "notifications", "kind": "queue", "async": false, "label": "order.confirmed", "action": "The worker renders the order-confirmed template.", "code": ["services/api/src/modules/notifications/templates/order-confirmed.tsx"], "confidence": "verified" },
+        { "from": "notifications", "to": "postmark", "kind": "email", "async": false, "label": "Order confirmation", "action": "Postmark delivers the confirmation e-mail.", "confidence": "likely" }
       ]
     },
     {
       "id": "browse-catalog",
       "name": "Customer browses products",
-      "summary": "A cached catalog read.",
+      "area": "catalogue",
+      "entry": { "kind": "endpoint", "name": "GET /api/products" },
+      "covers": [{ "kind": "endpoint", "name": "GET /api/products" }, { "kind": "page", "name": "/c/[slug]" }],
       "steps": [
-        { "module": "storefront", "action": "The category page is rendered on the server and asks for products.", "payload": "GET /api/products?category=shoes", "code": ["apps/storefront/src/app/c/[slug]/page.tsx:14"] },
-        { "module": "api", "action": "The products route parses filters and pagination.", "code": ["services/api/src/routes/products.ts:9"] },
-        { "module": "catalog", "action": "CatalogService.list() builds the query and the cache key.", "payload": "cache key", "code": ["services/api/src/modules/catalog/service.ts:22"] },
-        { "module": "cache", "action": "Redis is checked first; a hit returns immediately.", "payload": "cached page or miss" },
-        { "module": "db", "action": "On a miss, products and variants are read and the result is cached for 60 seconds.", "payload": "products" },
-        { "module": "storefront", "action": "The page renders the product grid." }
+        { "from": "customer", "to": "storefront", "kind": "http", "async": false, "label": "Opens a category page", "action": "The category page is rendered on the server and asks for products.", "code": ["apps/storefront/src/app/c/[slug]/page.tsx:14"], "confidence": "verified" },
+        { "from": "storefront", "to": "api", "kind": "http", "async": false, "label": "GET /api/products?category=shoes", "action": "The products route parses filters and pagination.", "code": ["services/api/src/routes/products.ts:9"], "confidence": "verified", "returns": "product grid data" },
+        { "from": "api", "to": "catalog", "kind": "call", "async": false, "label": "CatalogService.list()", "action": "CatalogService.list() builds the query and the cache key.", "code": ["services/api/src/modules/catalog/service.ts:22"], "confidence": "verified" },
+        { "from": "catalog", "to": "redis", "kind": "cache", "async": false, "label": "cache key", "action": "Redis is checked first; a hit returns immediately.", "confidence": "likely", "returns": "cached page or miss" },
+        { "from": "catalog", "to": "postgres", "kind": "db", "async": false, "label": "products, variants", "action": "Products and variants are read and the result is cached for 60 seconds.", "confidence": "likely", "condition": "only on a cache miss" }
       ]
     },
     {
       "id": "refund",
       "name": "Staff refunds an order",
-      "summary": "A support agent issues a full refund from the admin console.",
+      "area": "ordering",
+      "entry": { "kind": "endpoint", "name": "POST /api/admin/orders/:id/refund" },
+      "covers": [
+        { "kind": "endpoint", "name": "POST /api/admin/orders/:id/refund" },
+        { "kind": "page", "name": "admin /orders/:id" },
+        { "kind": "task", "name": "order.refunded" }
+      ],
       "steps": [
-        { "module": "admin", "action": "A support agent opens the order and presses Refund.", "payload": "POST /api/admin/orders/:id/refund", "code": ["apps/admin/src/pages/orders/OrderDetail.tsx:120"] },
-        { "module": "api", "action": "The admin route validates the request." },
-        { "module": "auth", "action": "requireRole('support') rejects callers without the support role.", "payload": "role check", "code": ["services/api/src/auth/requireRole.ts:8"] },
-        { "module": "orders", "action": "OrderService.refund() checks the order is paid and not already refunded.", "code": ["services/api/src/modules/orders/service.ts:140"] },
-        { "module": "payments", "action": "PaymentService.refund() asks Stripe for the refund with an idempotency key.", "payload": "refund request" },
-        { "module": "stripe", "action": "Stripe refunds the card and sends charge.refunded.", "payload": "charge.refunded" },
-        { "module": "inventory", "action": "Reserved stock is released back to sale." },
-        { "module": "db", "action": "Order moves to refunded; a negative payment row is recorded.", "payload": "Order (refunded)" },
-        { "module": "queue", "action": "A refund email job is queued.", "payload": "job: order.refunded" },
-        { "module": "email", "action": "The customer receives the refund confirmation." }
+        { "from": "support", "to": "admin", "kind": "http", "async": false, "label": "Presses Refund", "action": "OrderDetail shows the order; the Refund button sends the request.", "code": ["apps/admin/src/pages/orders/OrderDetail.tsx:120"], "confidence": "verified" },
+        { "from": "admin", "to": "api", "kind": "http", "async": false, "label": "POST /api/admin/orders/:id/refund", "action": "The admin route validates the request.", "confidence": "likely" },
+        { "from": "api", "to": "auth", "kind": "call", "async": false, "label": "requireRole('support')", "action": "requireRole('support') rejects callers without the support role.", "code": ["services/api/src/auth/requireRole.ts:8"], "confidence": "verified" },
+        { "from": "api", "to": "orders", "kind": "call", "async": false, "label": "OrderService.refund()", "action": "OrderService.refund() checks the order is paid and not already refunded.", "code": ["services/api/src/modules/orders/service.ts:140"], "confidence": "verified" },
+        { "from": "orders", "to": "payments", "kind": "call", "async": false, "label": "PaymentService.refund()", "action": "PaymentService.refund() asks Stripe for the refund with an idempotency key.", "confidence": "likely" },
+        { "from": "payments", "to": "stripe", "kind": "http", "async": false, "label": "refund request", "action": "Stripe refunds the card and sends charge.refunded.", "confidence": "likely" },
+        { "from": "orders", "to": "inventory", "kind": "call", "async": false, "label": "release stock", "action": "Reserved stock is released back to sale.", "confidence": "likely" },
+        { "from": "orders", "to": "postgres", "kind": "db", "async": false, "label": "Order (refunded)", "action": "The order moves to refunded; a negative payment row is recorded.", "confidence": "likely" },
+        { "from": "orders", "to": "redis", "kind": "queue", "async": true, "label": "job: order.refunded", "action": "A refund e-mail job is queued.", "confidence": "likely" },
+        { "from": "redis", "to": "notifications", "kind": "queue", "async": false, "label": "order.refunded", "action": "The worker renders the refund confirmation.", "confidence": "likely" },
+        { "from": "notifications", "to": "postmark", "kind": "email", "async": false, "label": "Refund confirmation", "action": "Postmark delivers the refund confirmation.", "confidence": "likely" }
       ]
     }
-  ]
+  ],
+  "processes": [
+    {
+      "id": "customer-buys",
+      "name": "Customer buys their cart",
+      "area": "ordering",
+      "actor": "customer",
+      "trigger": { "kind": "user-action", "description": "Customer presses Pay on the checkout page." },
+      "outcome": "Customer has a paid order and a confirmation e-mail.",
+      "nodes": [
+        { "id": "pay", "type": "start", "label": "Customer presses Pay", "actor": "customer", "next": ["hold"], "implementedBy": [{ "trace": "checkout", "steps": [1, 2, 3] }] },
+        { "id": "hold", "type": "step", "label": "Prices are recalculated and the stock is held", "actor": "system", "next": ["card"], "implementedBy": [{ "trace": "checkout", "steps": [4, 5, 6] }] },
+        { "id": "card", "type": "step", "label": "Customer enters card details", "actor": "customer", "next": ["paid"], "implementedBy": [{ "trace": "checkout", "steps": [7, 8, 9] }] },
+        { "id": "paid", "type": "decision", "label": "Payment succeeds?", "actor": "system", "next": [{ "when": "Yes", "to": "mark-paid" }, { "when": "No", "to": "unpaid" }] },
+        { "id": "mark-paid", "type": "step", "label": "Order is marked paid", "actor": "system", "next": ["confirm"], "implementedBy": [{ "trace": "stripe-payment-webhook", "steps": [1, 2] }] },
+        { "id": "confirm", "type": "step", "label": "Customer receives an order confirmation", "actor": "system", "next": ["done"], "implementedBy": [{ "trace": "stripe-payment-webhook", "steps": [3, 4, 5] }] },
+        { "id": "done", "type": "end", "label": "Order is ready to pack", "actor": "system" },
+        { "id": "unpaid", "type": "failure", "label": "Order stays unpaid", "actor": "customer" }
+      ],
+      "traces": ["checkout", "stripe-payment-webhook"],
+      "rules": ["Prices are always recalculated on the server.", "Stock is held for 15 minutes while the customer pays."]
+    },
+    {
+      "id": "customer-browses",
+      "name": "Customer browses products",
+      "area": "catalogue",
+      "actor": "customer",
+      "trigger": { "kind": "user-action", "description": "Customer opens a category." },
+      "outcome": "Customer sees the products in the category.",
+      "nodes": [
+        { "id": "open", "type": "start", "label": "Customer opens a category", "actor": "customer", "next": ["list"], "implementedBy": [{ "trace": "browse-catalog", "steps": [1] }] },
+        { "id": "list", "type": "step", "label": "Shop finds the products in that category", "actor": "system", "next": ["done"], "implementedBy": [{ "trace": "browse-catalog", "steps": [2, 3, 4, 5] }] },
+        { "id": "done", "type": "end", "label": "Customer sees the product grid", "actor": "customer" }
+      ],
+      "traces": ["browse-catalog"]
+    },
+    {
+      "id": "staff-refunds",
+      "name": "Support refunds an order",
+      "area": "ordering",
+      "actor": "support",
+      "trigger": { "kind": "user-action", "description": "Support agent presses Refund on an order." },
+      "outcome": "Customer's money is returned, stock is back on sale and the customer is told.",
+      "nodes": [
+        { "id": "ask", "type": "start", "label": "Support agent presses Refund", "actor": "support", "next": ["role"], "implementedBy": [{ "trace": "refund", "steps": [1, 2] }] },
+        { "id": "role", "type": "decision", "label": "Agent has the support role?", "actor": "system", "next": [{ "when": "Yes", "to": "state" }, { "when": "No", "to": "denied" }], "implementedBy": [{ "trace": "refund", "steps": [3] }] },
+        { "id": "state", "type": "decision", "label": "Order is paid and not yet refunded?", "actor": "system", "next": [{ "when": "Yes", "to": "money" }, { "when": "No", "to": "rejected" }], "implementedBy": [{ "trace": "refund", "steps": [4] }] },
+        { "id": "money", "type": "step", "label": "Customer's card is refunded", "actor": "system", "next": ["stock"], "implementedBy": [{ "trace": "refund", "steps": [5, 6] }] },
+        { "id": "stock", "type": "step", "label": "Stock goes back on sale", "actor": "system", "next": ["tell"], "implementedBy": [{ "trace": "refund", "steps": [7, 8] }] },
+        { "id": "tell", "type": "step", "label": "Customer receives a refund confirmation", "actor": "system", "next": ["done"], "implementedBy": [{ "trace": "refund", "steps": [9, 10, 11] }] },
+        { "id": "done", "type": "end", "label": "Order is refunded", "actor": "system" },
+        { "id": "denied", "type": "failure", "label": "Refund is refused: not allowed", "actor": "support" },
+        { "id": "rejected", "type": "failure", "label": "Refund is refused: order cannot be refunded", "actor": "support" }
+      ],
+      "traces": ["refund"],
+      "rules": ["Only staff with the support role can refund.", "An order can be refunded once, and only after it is paid."]
+    }
+  ],
+  "generator": "flow-diag 1.0.0-beta.1 (hand-upgraded example)"
 }

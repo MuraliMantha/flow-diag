@@ -3,16 +3,32 @@ import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js"
 import { z } from "zod";
 import { MAPPING_GUIDE, SERVER_INSTRUCTIONS } from "./guide.js";
 import {
-  coverage,
-  flowSchema,
+  DELETE_SECTIONS,
+  deleteItems,
+  ignoreEntries,
+  OpError,
+  saveArchitecture,
+  saveInventory,
+  saveProcess,
+  saveTrace,
+  type Change,
+} from "./ops.js";
+import { mermaidFor, writeMarkdownExport } from "./export.js";
+import { checkRefs } from "./refs.js";
+import {
+  actorSchema,
+  containerSchema,
+  domainSchema,
+  edgeSchema,
+  entryRefSchema,
   inventoryEntrySchema,
-  inventoryKey,
-  mapShape,
   moduleSchema,
+  processSchema,
   SCHEMA_VERSION,
+  traceSchema,
   type FlowMap,
-  type InventoryEntry,
 } from "./shared/schema.js";
+import { PHASES, status } from "./status.js";
 import { readMap, registerProject, resolveProjectRoot, writeMap } from "./store.js";
 import { PRODUCT, VERSION } from "./version.js";
 import { buildViewerLink, ensureViewer, openBrowser, resolvePort, sendFocus } from "./viewer.js";
@@ -29,49 +45,43 @@ const projectDirArg = z
   .optional()
   .describe("Absolute path of the project root. Defaults to the project the agent was started in.");
 
-function describeMap(map: FlowMap): string {
-  const cov = coverage(map);
-  const covText = cov.total > 0 ? `, coverage ${cov.covered}/${cov.total}` : "";
-  return `${map.project.name}: ${map.modules.length} modules, ${map.flows.length} flows${covText}`;
-}
+const entryArg = z.union([z.string().trim().min(1).max(160), entryRefSchema]);
 
-/** Drops references to journeys that no longer exist. */
-function pruneInventory(inventory: InventoryEntry[] | undefined, flowIds: Set<string>): InventoryEntry[] | undefined {
-  if (!inventory) return undefined;
-  return inventory.map((e) => (e.flows ? { ...e, flows: e.flows.filter((id) => flowIds.has(id)) } : e));
-}
-
-function coverageReport(map: FlowMap, limit: number): string {
-  const cov = coverage(map);
-  if (cov.total === 0) {
-    return "No inventory yet. List every page, endpoint, task, schedule, webhook and consumer with save_inventory, then trace journeys that cover them.";
-  }
-  const lines = [`Coverage: ${cov.covered}/${cov.total} inventory entries are in at least one journey.`, "", "By area:"];
-  for (const a of cov.areas) lines.push(`- ${a.area}: ${a.covered}/${a.total}${a.covered === a.total ? " (done)" : ""}`);
-  if (cov.uncovered.length === 0) {
-    lines.push("", "Everything is covered. Call open_map to show the result.");
-    return lines.join("\n");
-  }
-  lines.push("", `Not covered yet (${cov.uncovered.length}${cov.uncovered.length > limit ? `, first ${limit}` : ""}):`);
-  for (const e of cov.uncovered.slice(0, limit)) {
-    lines.push(`- [${e.area ?? "Other"}] ${e.kind} ${e.name}${e.code ? ` (${e.code})` : ""}`);
-  }
-  lines.push("", "Trace journeys for these with save_flow, listing them in `covers`, then call get_coverage again.");
-  return lines.join("\n");
-}
-
-function errorList(errors: string[]): string {
-  const shown = errors.slice(0, 40).map((e) => `- ${e}`);
-  if (errors.length > shown.length) shown.push(`- ...and ${errors.length - shown.length} more`);
+function list(items: string[], max = 40): string {
+  const shown = items.slice(0, max).map((e) => `- ${e}`);
+  if (items.length > shown.length) shown.push(`- ...and ${items.length - shown.length} more`);
   return shown.join("\n");
+}
+
+function describeMap(map: FlowMap): string {
+  const s = status(map);
+  return `${map.project.name}: ${map.containers.length} containers, ${map.domains.length} domains, ${map.modules.length} modules, ${map.traces.length} traces, ${map.processes.length} processes, coverage ${s.coverage.covered}/${s.coverage.total}`;
 }
 
 async function guarded(work: () => Promise<ToolResult>): Promise<ToolResult> {
   try {
     return await work();
   } catch (err) {
+    if (err instanceof OpError) return text(`Not saved. Fix these and try again:\n${list(err.errors)}`, true);
     return text(`Error: ${(err as Error).message}`, true);
   }
+}
+
+/** An empty map for the first write of a new project. */
+function emptyMap(root: string): FlowMap {
+  const name = root.split(/[\\/]/).filter(Boolean).pop() ?? "Project";
+  return {
+    schemaVersion: SCHEMA_VERSION,
+    project: { name },
+    actors: [],
+    containers: [],
+    domains: [],
+    modules: [],
+    edges: [],
+    processes: [],
+    traces: [],
+    inventory: [],
+  };
 }
 
 export async function runMcpServer(): Promise<void> {
@@ -85,209 +95,245 @@ export async function runMcpServer(): Promise<void> {
     return client?.name ? `${PRODUCT} ${VERSION} via ${client.name}` : `${PRODUCT} ${VERSION}`;
   };
 
+  /**
+   * Read → edit → validate the whole map → write. Either the change fully
+   * applies or nothing is written.
+   */
+  async function write(
+    projectDir: string | undefined,
+    edit: (map: FlowMap) => Change,
+    opts: { allowNew?: boolean; project?: { name: string; description?: string; repoUrl?: string } } = {},
+  ): Promise<ToolResult> {
+    const root = await resolveProjectRoot(projectDir);
+    const current = await readMap(root);
+    if (current.status === "invalid") {
+      return text(`The map at ${current.file} is invalid, so nothing can be added to it yet. Errors:\n${list(current.errors)}`, true);
+    }
+    if (current.status === "missing" && !opts.allowNew) {
+      return text("There is no map yet. Start with save_architecture (phases 1-4).", true);
+    }
+    let base = current.status === "ok" ? current.map : emptyMap(root);
+    if (opts.project) base = { ...base, project: { ...base.project, ...opts.project } };
+    const change = edit(base);
+    const result = await writeMap(root, change.map, generator());
+    if (!result.ok) return text(`Not saved. Fix these and try again:\n${list(result.errors)}`, true);
+    await registerProject(root, result.map.project.name);
+
+    const s = status(result.map);
+    const lines: string[] = [];
+    if (current.status === "ok" && current.migrated) lines.push("Upgraded the map file to format v2.");
+    if (!result.changed) lines.push("No changes: the map already matches.");
+    if (change.added.length) lines.push(`Added (${change.added.length}): ${change.added.slice(0, 30).join(", ")}${change.added.length > 30 ? ", ..." : ""}`);
+    if (change.updated.length) lines.push(`Updated (${change.updated.length}): ${change.updated.slice(0, 30).join(", ")}${change.updated.length > 30 ? ", ..." : ""}`);
+    if (change.warnings.length) lines.push(`Warnings:\n${list(change.warnings)}`);
+    lines.push(describeMap(result.map));
+    lines.push(`Next: ${s.next}`);
+    return text(lines.join("\n"));
+  }
+
+  // --- read ----------------------------------------------------------------
+
   server.registerTool(
-    "get_map",
+    "get_status",
     {
-      title: "Get architecture map",
+      title: "Get mapping status",
       description:
-        "Read the project's current flow-diag map (.flow-diag/map.json): its modules and request flows. Call this before changing the map.",
+        "Where the map stands: which phase is complete (context, containers, domains, modules, inventory, traces, processes), coverage per area, uncovered entry points (paged), traces without a process, warnings and stale code references. Call it first to resume, and whenever you finish a phase.",
       inputSchema: {
         project_dir: projectDirArg,
-        include_inventory: z
-          .boolean()
-          .optional()
-          .describe("Also return the full inventory. Defaults to false; use get_coverage to see what is left."),
+        offset: z.number().int().min(0).optional().describe("Skip this many uncovered entries (paging)."),
+        limit: z.number().int().min(1).max(500).optional().describe("Most uncovered entries to list. Default 100."),
+        area: z.string().optional().describe("Only list uncovered entries in this area."),
       },
       annotations: { readOnlyHint: true, openWorldHint: false },
     },
-    ({ project_dir, include_inventory }) =>
-      guarded(async () => {
-        const root = await resolveProjectRoot(project_dir);
-        const result = await readMap(root);
-        if (result.status === "missing") {
-          return text(
-            `No map yet for ${root} (expected ${result.file}).\n\nTo create one:\n${MAPPING_GUIDE}`,
-          );
-        }
-        if (result.status === "invalid") {
-          return text(
-            `The map at ${result.file} exists but is invalid. Fix these and save it again with save_map:\n${errorList(result.errors)}`,
-          );
-        }
-        const { inventory, ...rest } = result.map;
-        const body = include_inventory ? result.map : rest;
-        const note =
-          inventory && !include_inventory
-            ? `\nInventory: ${inventory.length} entries (omitted; pass include_inventory or call get_coverage).`
-            : "";
-        return text(`${describeMap(result.map)} (saved ${result.modifiedAt})${note}\n\n${JSON.stringify(body, null, 2)}`);
-      }),
-  );
-
-  server.registerTool(
-    "save_map",
-    {
-      title: "Save architecture map",
-      description:
-        "Replace the project's whole map with the given modules and flows. If `inventory` is left out, the saved inventory is kept. Validates ids and that every step points at a known module; on failure nothing is written and the errors are returned.",
-      inputSchema: {
-        project_dir: projectDirArg,
-        map: mapShape.extend({ schemaVersion: z.literal(SCHEMA_VERSION).optional() }),
-      },
-      annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false },
-    },
-    ({ project_dir, map }) =>
-      guarded(async () => {
-        const root = await resolveProjectRoot(project_dir);
-        let next = map;
-        if (map.inventory === undefined) {
-          const current = await readMap(root);
-          if (current.status === "ok" && current.map.inventory) {
-            const flowIds = new Set((map.flows ?? []).map((f) => f.id));
-            next = { ...map, inventory: pruneInventory(current.map.inventory, flowIds) };
-          }
-        }
-        const result = await writeMap(root, next, generator());
-        if (!result.ok) return text(`Map not saved. Fix these and try again:\n${errorList(result.errors)}`, true);
-        await registerProject(root, result.map.project.name);
-        return text(`Saved ${describeMap(result.map)} to ${result.file}. Call open_map to show it.`);
-      }),
-  );
-
-  server.registerTool(
-    "save_flow",
-    {
-      title: "Add or update one flow",
-      description:
-        "Add a request flow to the existing map, or replace the flow with the same id. Also adds or updates any modules passed in `modules`. Use this for incremental updates instead of resending the whole map.",
-      inputSchema: {
-        project_dir: projectDirArg,
-        flow: flowSchema,
-        modules: z.array(moduleSchema).max(50).optional().describe("New or changed modules this flow needs."),
-        covers: z
-          .array(z.string().trim().min(1).max(160))
-          .max(100)
-          .optional()
-          .describe("Names of the inventory entries this journey covers, e.g. ['POST /api/billing/checkout/', 'stripe_webhook']."),
-      },
-      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
-    },
-    ({ project_dir, flow, modules, covers }) =>
+    ({ project_dir, offset, limit, area }) =>
       guarded(async () => {
         const root = await resolveProjectRoot(project_dir);
         const current = await readMap(root);
-        if (current.status !== "ok") {
-          return text(
-            current.status === "missing"
-              ? "There is no map yet. Create one with save_map first."
-              : `The existing map is invalid; repair it with save_map first:\n${errorList(current.errors)}`,
-            true,
-          );
-        }
+        if (current.status === "missing") return text(`No map yet for ${root}. Start at phase 1.\n\n${MAPPING_GUIDE}`);
+        if (current.status === "invalid") return text(`The map at ${current.file} is invalid:\n${list(current.errors)}`, true);
         const map = current.map;
-        const moduleIndex = new Map(map.modules.map((m, i) => [m.id, i]));
-        const nextModules = [...map.modules];
-        for (const m of modules ?? []) {
-          const at = moduleIndex.get(m.id);
-          if (at === undefined) nextModules.push(m);
-          else nextModules[at] = m;
+        const s = status(map);
+        const refs = await checkRefs(root, map);
+        const out: string[] = [describeMap(map)];
+        if (current.migrated) {
+          out.push(`\nThis map is in format v1 and was upgraded in memory (the file is rewritten on the next save). To do:\n${list(current.migrated.todo)}`);
         }
-        const flowAt = map.flows.findIndex((f) => f.id === flow.id);
-        const nextFlows = [...map.flows];
-        if (flowAt === -1) nextFlows.push(flow);
-        else nextFlows[flowAt] = flow;
-
-        let inventory = map.inventory;
-        const unknown: string[] = [];
-        if (covers && covers.length > 0) {
-          const wanted = new Set(covers.map((c) => c.trim().toLowerCase()));
-          const matched = new Set<string>();
-          inventory = (inventory ?? []).map((e) => {
-            const name = e.name.trim().toLowerCase();
-            if (!wanted.has(name)) return e;
-            matched.add(name);
-            return { ...e, flows: [...new Set([...(e.flows ?? []), flow.id])] };
-          });
-          for (const c of covers) if (!matched.has(c.trim().toLowerCase())) unknown.push(c);
+        out.push("\nPhases:");
+        for (const p of s.phases) out.push(`${p.done ? "[x]" : "[ ]"} ${PHASES.indexOf(p.phase) + 1}. ${p.phase}: ${p.detail}`);
+        out.push(`\nNext: ${s.next}`);
+        if (s.coverage.total > 0) {
+          out.push("\nCoverage by area:");
+          for (const a of s.coverage.areas) out.push(`- ${a.area}: ${a.covered}/${a.total}${a.covered === a.total ? " (done)" : ""}`);
         }
-
-        const result = await writeMap(root, { ...map, modules: nextModules, flows: nextFlows, inventory }, generator());
-        if (!result.ok) return text(`Flow not saved. Fix these and try again:\n${errorList(result.errors)}`, true);
-        const warn =
-          unknown.length > 0
-            ? `\nNot in the inventory, so not marked as covered: ${unknown.join(", ")}. Add them with save_inventory if they are real.`
-            : "";
-        return text(
-          `${flowAt === -1 ? "Added" : "Updated"} flow '${flow.id}' (${flow.steps.length} steps). ${describeMap(result.map)}.${warn}`,
-        );
+        const uncovered = s.coverage.uncovered.filter((e) => !area || (e.area ?? "").toLowerCase() === area.toLowerCase());
+        if (uncovered.length > 0) {
+          const from = offset ?? 0;
+          const page = uncovered.slice(from, from + (limit ?? 100));
+          out.push(`\nNot covered (${uncovered.length}${area ? ` in ${area}` : ""}; showing ${from + 1}-${from + page.length}):`);
+          out.push(list(page.map((e) => `[${e.area ?? "Other"}] ${e.kind} ${e.name}${e.code ? ` (${e.code})` : ""}`), 500));
+        }
+        if (s.tracesWithoutProcess.length && map.processes.length) out.push(`\nTraces not linked to a process (${s.tracesWithoutProcess.length}):\n${list(s.tracesWithoutProcess, 30)}`);
+        if (s.processesWithoutTraces.length) out.push(`\nProcesses with no trace: ${s.processesWithoutTraces.join(", ")}`);
+        if (refs.noSource) out.push(`
+None of the ${refs.checked} code references exist under this project directory; check project_dir.`);
+        else if (refs.stale.length) out.push(`\nStale code references (${refs.stale.length} of ${refs.checked}); run check_refs for the full list.`);
+        if (s.warnings.length) out.push(`\nWarnings:\n${list(s.warnings, 20)}`);
+        return text(out.join("\n"));
       }),
+  );
+
+  const SECTIONS = ["project", "actors", "containers", "domains", "modules", "edges", "traces", "processes", "inventory"] as const;
+  server.registerTool(
+    "get_map",
+    {
+      title: "Get the map",
+      description:
+        "Read the map, or one section of it. Without a section, returns everything except the inventory (use section 'inventory' or get_status for that). Use ids to read specific items.",
+      inputSchema: {
+        project_dir: projectDirArg,
+        section: z.enum(SECTIONS).optional(),
+        ids: z.array(z.string()).max(200).optional().describe("Only these ids (for inventory: entry names)."),
+      },
+      annotations: { readOnlyHint: true, openWorldHint: false },
+    },
+    ({ project_dir, section, ids }) =>
+      guarded(async () => {
+        const root = await resolveProjectRoot(project_dir);
+        const current = await readMap(root);
+        if (current.status === "missing") return text(`No map yet for ${root}.\n\n${MAPPING_GUIDE}`);
+        if (current.status === "invalid") return text(`The map at ${current.file} is invalid:\n${list(current.errors)}`, true);
+        const map = current.map;
+        const pick = (items: Array<{ id?: string; name?: string }>) =>
+          ids ? items.filter((x) => ids.includes(x.id ?? "") || ids.some((i) => i.toLowerCase() === (x.name ?? "").toLowerCase())) : items;
+        let body: unknown;
+        if (!section) {
+          const { inventory, ...rest } = map;
+          body = { ...rest, inventory: `${inventory.length} entries (section 'inventory')` };
+        } else if (section === "project") body = map.project;
+        else body = pick(map[section] as Array<{ id?: string; name?: string }>);
+        return text(`${describeMap(map)} (saved ${current.modifiedAt})\n\n${JSON.stringify(body, null, 2)}`);
+      }),
+  );
+
+  // --- write ---------------------------------------------------------------
+
+  server.registerTool(
+    "save_architecture",
+    {
+      title: "Save architecture",
+      description:
+        "Add or update actors, containers, domains, modules and explicit edges (any subset; merged by id, edges by from+to+kind). Creates the map on first use. More than 20 domains is rejected unless force: true with a reason.",
+      inputSchema: {
+        project_dir: projectDirArg,
+        project: z
+          .object({ name: z.string().trim().min(1).max(80), description: z.string().trim().max(400).optional(), repoUrl: z.string().url().max(300).optional() })
+          .optional()
+          .describe("Project name and one-line description (set on the first call)."),
+        actors: z.array(actorSchema).max(50).optional(),
+        containers: z.array(containerSchema).max(30).optional(),
+        domains: z.array(domainSchema).max(40).optional(),
+        modules: z.array(moduleSchema).max(150).optional(),
+        edges: z.array(edgeSchema).max(200).optional().describe("Only for links no trace shows, e.g. API -> telemetry."),
+        force: z.boolean().optional(),
+        reason: z.string().max(300).optional(),
+      },
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+    },
+    ({ project_dir, project, ...input }) =>
+      guarded(() => write(project_dir, (map) => saveArchitecture(map, input), { allowNew: true, ...(project ? { project } : {}) })),
   );
 
   server.registerTool(
     "save_inventory",
     {
-      title: "Save the code inventory",
+      title: "Save inventory",
       description:
-        "Add or update inventory entries: everything in the code a journey can start from (pages, endpoints, tasks, schedules, webhooks, consumers, commands, signals). Entries are matched by kind + name and keep their coverage. Save one area at a time. Requires a map (create it with save_map first).",
+        "Add or update entry points (pages, endpoints, tasks, schedules, webhooks, consumers, commands, signals), one area at a time. Matched by kind + name; keeps coverage and ignore marks. replace_area removes that area's entries not in this request.",
       inputSchema: {
         project_dir: projectDirArg,
-        entries: z.array(inventoryEntrySchema.omit({ flows: true })).min(1).max(500),
-        replace_area: z
-          .string()
-          .optional()
-          .describe("Remove this area's saved entries that are not in `entries` (use when re-scanning an area)."),
+        entries: z.array(inventoryEntrySchema).min(1).max(500),
+        replace_area: z.string().optional(),
       },
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     },
     ({ project_dir, entries, replace_area }) =>
-      guarded(async () => {
-        const root = await resolveProjectRoot(project_dir);
-        const current = await readMap(root);
-        if (current.status !== "ok") {
-          return text(
-            current.status === "missing"
-              ? "There is no map yet. Save the modules with save_map first (flows may be empty), then the inventory."
-              : `The existing map is invalid; repair it with save_map first:\n${errorList(current.errors)}`,
-            true,
-          );
-        }
-        const map = current.map;
-        const incoming = new Set(entries.map(inventoryKey));
-        let inventory = [...(map.inventory ?? [])];
-        if (replace_area) {
-          const area = replace_area.trim().toLowerCase();
-          inventory = inventory.filter((e) => (e.area ?? "").toLowerCase() !== area || incoming.has(inventoryKey(e)));
-        }
-        const index = new Map(inventory.map((e, i) => [inventoryKey(e), i]));
-        let added = 0;
-        let updated = 0;
-        for (const e of entries) {
-          const key = inventoryKey(e);
-          const at = index.get(key);
-          if (at === undefined) {
-            index.set(key, inventory.length);
-            inventory.push(e);
-            added += 1;
-          } else {
-            inventory[at] = { ...e, flows: inventory[at]!.flows };
-            updated += 1;
-          }
-        }
-        const result = await writeMap(root, { ...map, inventory }, generator());
-        if (!result.ok) return text(`Inventory not saved. Fix these and try again:\n${errorList(result.errors)}`, true);
-        return text(`Inventory: ${added} added, ${updated} updated. ${describeMap(result.map)}.`);
-      }),
+      guarded(() => write(project_dir, (map) => saveInventory(map, entries, replace_area))),
   );
 
   server.registerTool(
-    "get_coverage",
+    "save_trace",
     {
-      title: "Get mapping coverage",
+      title: "Save a technical trace",
       description:
-        "Report how much of the inventory is covered by journeys, per area, and list the entries not covered yet. Call it first (to resume) and after each area.",
+        "Add or replace one trace: hop-by-hop steps between actors, containers and modules, from its entry point to the final effect. `entry` and `covers` name inventory entries (by name, or { kind, name } when a name is ambiguous); they mark those entries covered. Rejected until the architecture has at least 1 actor, 2 containers and 1 domain.",
       inputSchema: {
         project_dir: projectDirArg,
-        limit: z.number().int().min(1).max(500).optional().describe("Most uncovered entries to list. Defaults to 150."),
+        trace: traceSchema.omit({ entry: true, covers: true }).extend({
+          entry: entryArg.describe("The inventory entry that starts it."),
+          covers: z.array(entryArg).max(100).optional().describe("Other inventory entries it covers."),
+        }),
+      },
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+    },
+    ({ project_dir, trace }) => guarded(() => write(project_dir, (map) => saveTrace(map, trace))),
+  );
+
+  server.registerTool(
+    "save_process",
+    {
+      title: "Save a business process",
+      description:
+        "Add or replace one business process: actor, trigger, outcome and a graph of nodes (start, step, decision, wait, end, failure) in plain business words, each step linked to the trace steps that implement it (implementedBy). The graph must be connected, with one start, an end, and labelled branches on decisions. Rejected until a trace exists in its area.",
+      inputSchema: { project_dir: projectDirArg, process: processSchema },
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+    },
+    ({ project_dir, process }) => guarded(() => write(project_dir, (map) => saveProcess(map, process))),
+  );
+
+  server.registerTool(
+    "ignore_entries",
+    {
+      title: "Ignore entry points",
+      description:
+        "Mark inventory entries that start no real business flow (health checks, debug routes, admin-only internals) as ignored, with a reason. Ignored entries count as covered.",
+      inputSchema: {
+        project_dir: projectDirArg,
+        entries: z.array(entryArg).min(1).max(200),
+        reason: z.string().trim().min(1).max(120),
+      },
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+    },
+    ({ project_dir, entries, reason }) => guarded(() => write(project_dir, (map) => ignoreEntries(map, entries, reason))),
+  );
+
+  server.registerTool(
+    "delete",
+    {
+      title: "Delete map items",
+      description:
+        "Remove items by id (edges: 'from>to:kind'; inventory: entry names). Refuses while something still references them; cascade: true also removes optional references (edges, links, coverage). Required references (a module's domain or container, trace steps, a process actor) must be re-pointed first.",
+      inputSchema: {
+        project_dir: projectDirArg,
+        section: z.enum(DELETE_SECTIONS),
+        ids: z.array(z.string().min(1)).min(1).max(200),
+        cascade: z.boolean().optional(),
+      },
+      annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false },
+    },
+    ({ project_dir, section, ids, cascade }) => guarded(() => write(project_dir, (map) => deleteItems(map, section, ids, cascade))),
+  );
+
+  server.registerTool(
+    "check_refs",
+    {
+      title: "Check code references",
+      description:
+        "Verify that every code path and line in the map still exists, and that the code names in each trace step are still near the cited line. Returns the stale references with a suggested new line where one is found.",
+      inputSchema: {
+        project_dir: projectDirArg,
+        limit: z.number().int().min(1).max(500).optional().describe("Most stale references to list. Default 100."),
       },
       annotations: { readOnlyHint: true, openWorldHint: false },
     },
@@ -295,11 +341,49 @@ export async function runMcpServer(): Promise<void> {
       guarded(async () => {
         const root = await resolveProjectRoot(project_dir);
         const current = await readMap(root);
-        if (current.status === "missing") return text(`No map yet for ${root}. Start fresh:\n${MAPPING_GUIDE}`);
-        if (current.status === "invalid") {
-          return text(`The map at ${current.file} is invalid; repair it with save_map:\n${errorList(current.errors)}`, true);
+        if (current.status !== "ok") return text(current.status === "missing" ? "There is no map yet." : `The map is invalid:\n${list(current.errors)}`, true);
+        const report = await checkRefs(root, current.map);
+        if (report.stale.length === 0) return text(`All ${report.checked} code references are current.`);
+        if (report.noSource) return text(`None of the ${report.checked} code references exist under ${root}. Is project_dir the root of the project's code? (Paths in the map are relative to it.)`, true);
+        const shown = report.stale
+          .slice(0, limit ?? 100)
+          .map((s) => `${s.where}: ${s.ref}: ${s.problem}${s.suggestion ? ` (try ${s.suggestion})` : ""}`);
+        return text(`${report.stale.length} of ${report.checked} code references are stale:\n${list(shown, 500)}\n\nFix them with save_trace / save_architecture / save_inventory.`);
+      }),
+  );
+
+  server.registerTool(
+    "export",
+    {
+      title: "Export diagrams",
+      description:
+        "Export the map for documents and pull requests. format 'mermaid' returns one diagram that renders on GitHub: view 'architecture' (level 0 context, 1 containers, 2 domains), 'trace' or 'process' with its id. format 'markdown' writes .flow-diag/export/ARCHITECTURE.md: an overview, the context and containers diagrams, then one section per domain with its modules, entry points, processes and traces.",
+      inputSchema: {
+        project_dir: projectDirArg,
+        format: z.enum(["mermaid", "markdown"]),
+        view: z.enum(["architecture", "trace", "process"]).optional().describe("For mermaid. Default architecture."),
+        id: z.string().optional().describe("Trace or process id (or a container id for architecture level 2)."),
+        level: z.number().int().min(0).max(2).optional().describe("Architecture level for mermaid. Default 1."),
+      },
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+    },
+    ({ project_dir, format, view, id, level }) =>
+      guarded(async () => {
+        const root = await resolveProjectRoot(project_dir);
+        const current = await readMap(root);
+        if (current.status !== "ok") return text(current.status === "missing" ? "There is no map yet." : `The map is invalid:
+${list(current.errors)}`, true);
+        if (format === "markdown") {
+          const out = await writeMarkdownExport(root, current.map);
+          return text(`Wrote ${out.file} (${Math.round(out.bytes / 1024)} KB). Its diagrams are Mermaid and render on GitHub; regenerate it after the map changes.`);
         }
-        return text(`${describeMap(current.map)}\n\n${coverageReport(current.map, limit ?? 150)}`);
+        try {
+          return text(`\`\`\`mermaid
+${mermaidFor(current.map, view ?? "architecture", id, level)}
+\`\`\``);
+        } catch (err) {
+          return text((err as Error).message, true);
+        }
       }),
   );
 
@@ -308,46 +392,41 @@ export async function runMcpServer(): Promise<void> {
     {
       title: "Open the map in the browser",
       description:
-        "Show the map in the flow-diag viewer, optionally jumping to a flow or module. Starts the local viewer if it is not running and reuses an open browser tab when there is one.",
+        "Show the map in the flow-diag viewer, optionally at a view and item: view 'architecture' with a container/domain/module id, 'trace' with a trace id, or 'process' with a process id. Starts the local viewer if needed and reuses an open tab.",
       inputSchema: {
         project_dir: projectDirArg,
-        flow_id: z.string().optional().describe("Flow to select and play from the first step."),
-        module_id: z.string().optional().describe("Module to select."),
-        open_browser: z
-          .boolean()
-          .optional()
-          .describe("Open a browser tab if none is connected. Defaults to true."),
+        view: z.enum(["architecture", "process", "trace"]).optional(),
+        id: z.string().optional(),
+        level: z.number().int().min(0).max(4).optional().describe("Architecture level: 0 context, 1 containers, 2 domains, 3 modules, 4 components."),
+        open_browser: z.boolean().optional().describe("Open a browser tab if none is connected. Defaults to true."),
       },
       annotations: { readOnlyHint: true, openWorldHint: false },
     },
-    ({ project_dir, flow_id, module_id, open_browser }) =>
+    ({ project_dir, view, id, level, open_browser }) =>
       guarded(async () => {
         const root = await resolveProjectRoot(project_dir);
         const current = await readMap(root);
-        if (current.status === "missing") return text("There is no map yet. Create one with save_map first.", true);
+        if (current.status === "missing") return text("There is no map yet. Start with save_architecture.", true);
+        const at = { ...(view ? { view } : {}), ...(id ? { id } : {}), ...(level !== undefined ? { level } : {}) };
         const port = resolvePort();
         const viewer = await ensureViewer(port);
-        const focus = await sendFocus(port, { projectDir: root, flowId: flow_id, moduleId: module_id });
-        const link = buildViewerLink(port, focus.projectId, flow_id, module_id);
+        const focus = await sendFocus(port, { projectDir: root, ...at });
+        const full = buildViewerLink(port, focus.projectId, at);
         const shouldOpen = open_browser !== false && focus.viewers === 0;
-        if (shouldOpen) openBrowser(link);
-        const where = shouldOpen
-          ? "Opened it in the browser"
-          : focus.viewers > 0
-            ? "The open viewer tab switched to it"
-            : "Viewer is ready";
+        if (shouldOpen) openBrowser(full);
+        const where = shouldOpen ? "Opened it in the browser" : focus.viewers > 0 ? "The open viewer tab switched to it" : "Viewer is ready";
         const warn = current.status === "invalid" ? " Note: the map is currently invalid; the viewer shows the errors." : "";
-        return text(`${where}: ${link}${viewer.started ? " (viewer started)" : ""}.${warn}`);
+        return text(`${where}: ${full}${viewer.started ? " (viewer started)" : ""}.${warn}`);
       }),
   );
 
   server.registerPrompt(
     "map_project",
     {
-      title: "Map this project's architecture",
-      description: "Create or update the flow-diag map for the current project, then open it.",
+      title: "Map this project",
+      description: "Build or continue the flow-diag map of this project (architecture, traces, business processes), then open it.",
       argsSchema: {
-        focus: z.string().optional().describe("Optional area to concentrate on, e.g. 'billing' or 'the lesson player'."),
+        focus: z.string().optional().describe("Optional area to concentrate on, e.g. 'billing'."),
       },
     },
     ({ focus }) => ({
@@ -356,7 +435,7 @@ export async function runMcpServer(): Promise<void> {
           role: "user",
           content: {
             type: "text",
-            text: `Map this project's architecture with flow-diag${focus ? `. Only the area "${focus}": its inventory, modules and every journey in it; leave other areas alone` : ", covering everything"}.\n\n${MAPPING_GUIDE}`,
+            text: `Map this project with flow-diag${focus ? `. Only the area "${focus}": its inventory, traces and processes; leave other areas alone` : ", covering everything"}. Start with get_status.\n\n${MAPPING_GUIDE}`,
           },
         },
       ],

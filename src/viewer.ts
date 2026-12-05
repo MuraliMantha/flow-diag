@@ -65,6 +65,10 @@ export interface FocusRequest {
   projectId?: string;
   flowId?: string;
   moduleId?: string;
+  /** Map format v2 views. */
+  view?: "architecture" | "process" | "trace";
+  id?: string;
+  level?: number;
 }
 
 export async function sendFocus(
@@ -82,10 +86,17 @@ export async function sendFocus(
   return { projectId: body.projectId ?? "", viewers: body.viewers ?? 0 };
 }
 
-export function buildViewerLink(port: number, projectId: string, flowId?: string, moduleId?: string): string {
+export function buildViewerLink(
+  port: number,
+  projectId: string,
+  at: { flowId?: string; moduleId?: string; view?: string; id?: string; level?: number } = {},
+): string {
   const params = new URLSearchParams({ project: projectId });
-  if (flowId) params.set("flow", flowId);
-  if (moduleId) params.set("module", moduleId);
+  if (at.view) params.set("view", at.view);
+  if (at.id) params.set("id", at.id);
+  if (at.level !== undefined) params.set("level", String(at.level));
+  if (at.flowId) params.set("flow", at.flowId);
+  if (at.moduleId) params.set("module", at.moduleId);
   return `${viewerUrl(port)}/?${params.toString()}`;
 }
 
