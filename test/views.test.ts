@@ -1,0 +1,187 @@
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { describe, it } from "node:test";
+import type { FlowMap } from "../src/shared/schema.js";
+import { businessStepsFor, sequenceLayout } from "../src/shared/sequence.js";
+import { happyPath, playPath, processesUsingTrace, swimlaneLayout } from "../src/shared/swimlane.js";
+import { clone, sampleMap } from "./fixtures.js";
+
+const shop = JSON.parse(readFileSync(new URL("../examples/shop/.flow-diag/map.json", import.meta.url), "utf8")) as FlowMap;
+const trace = (m: FlowMap, id: string) => m.traces.find((t) => t.id === id)!;
+const proc = (m: FlowMap, id: string) => m.processes.find((p) => p.id === id)!;
+
+describe("sequence layout", () => {
+  const map = sampleMap();
+
+  it("orders callers first, the system in the middle and third parties outside the boundary", () => {
+    const l = sequenceLayout(map, trace(map, "stripe-webhook"));
+    assert.deepEqual(
+      l.participants.map((p) => p.id),
+      ["payments", "postgres", "redis", "receipts", "stripe-events", "ses"],
+    );
+    const outside = l.participants.filter((p) => p.external).map((p) => p.id);
+    assert.deepEqual(outside, ["stripe-events", "ses"]);
+    assert.ok(l.boundary);
+    for (const p of l.participants) {
+      const inside: boolean = p.x > l.boundary!.x0 && p.x < l.boundary!.x1;
+      assert.equal(inside, !p.external, `${p.id} ${inside ? "inside" : "outside"} the boundary`);
+    }
+  });
+
+  it("people start on the left", () => {
+    const l = sequenceLayout(map, trace(map, "checkout"));
+    assert.equal(l.participants[0]!.id, "customer");
+    assert.equal(l.participants.at(-1)!.id, "stripe");
+  });
+
+  it("puts a 'later' break before async steps (not before the first) and draws returns", () => {
+    const l = sequenceLayout(map, trace(map, "stripe-webhook"));
+    assert.deepEqual(l.rows.filter((r) => r.type === "break").map((r) => (r as { before: number }).before), [3, 4]);
+    const first = l.rows.find((r) => r.type === "step" && r.n === 1);
+    assert.ok(first && first.type === "step" && first.async && first.kind === "webhook");
+    const c = sequenceLayout(map, trace(map, "checkout"));
+    const ret = c.rows.filter((r) => r.type === "return");
+    assert.deepEqual(ret.map((r) => (r as { n: number }).n), [2, 4]);
+    const r2 = ret[0] as { x1: number; x2: number };
+    const s2 = c.rows.find((r) => r.type === "step" && r.n === 2) as { x1: number; x2: number };
+    assert.equal(r2.x1, s2.x2);
+    assert.equal(r2.x2, s2.x1);
+  });
+
+  it("marks likely steps, self-calls and conditions; rows only go down", () => {
+    const m = clone(map);
+    const t = trace(m, "checkout");
+    t.steps.push({ from: "order-service", to: "order-service", kind: "call", async: false, label: "recalculate", action: "Totals are recomputed.", confidence: "likely", condition: "coupon applied" });
+    t.steps.push({ from: "order-service", to: "postgres", kind: "db", async: false, label: "coupon use", action: "Coupon use stored.", confidence: "verified", condition: "coupon applied" });
+    const l = sequenceLayout(m, t);
+    const self = l.rows.find((r) => r.type === "step" && r.n === 5);
+    assert.ok(self && self.type === "step" && self.self && self.likely);
+    assert.equal(l.frames.length, 1);
+    assert.deepEqual(l.frames[0]!.steps, [5, 6]);
+    assert.equal(l.frames[0]!.label, "coupon applied");
+    let y = 0;
+    for (const r of l.rows) {
+      assert.ok(r.y > y, "rows go down");
+      y = r.y;
+    }
+    assert.ok(l.height > y);
+    assert.deepEqual(Object.keys(l.stepTop).map(Number), [1, 2, 3, 4, 5, 6]);
+  });
+
+  it("lists the business steps a trace step implements", () => {
+    assert.deepEqual(businessStepsFor(map, "stripe-webhook", 4).map((b) => b.node), ["receipt"]);
+    assert.deepEqual(businessStepsFor(map, "checkout", 3), []);
+  });
+
+  it("shop: the Stripe webhook renders with Stripe outside and an async break before the notification", () => {
+    const t = trace(shop, "stripe-payment-webhook");
+    const l = sequenceLayout(shop, t);
+    const stripe = l.participants.find((p) => p.id === "stripe-events")!;
+    assert.ok(stripe.external && l.boundary && stripe.x > l.boundary.x1);
+    assert.deepEqual(l.rows.filter((r) => r.type === "break").map((r) => (r as { before: number }).before), [3]);
+  });
+});
+
+describe("swimlane layout", () => {
+  const map = sampleMap();
+
+  it("one lane per actor plus System; the starting actor first, outside parties last", () => {
+    const l = swimlaneLayout(map, proc(map, "pay-for-order"));
+    assert.deepEqual(l.lanes.map((x) => x.id), ["customer", "system", "stripe-events"]);
+    const lane = Object.fromEntries(l.nodes.map((n) => [n.id, n.lane]));
+    // 'done' has no actor: it inherits the lane of the node before it.
+    assert.equal(lane.done, "system");
+    for (const n of l.nodes) {
+      const ln = l.lanes.find((x) => x.id === n.lane)!;
+      assert.ok(n.y - n.h / 2 >= ln.y && n.y + n.h / 2 <= ln.y + ln.height, `${n.id} sits inside its lane`);
+    }
+  });
+
+  it("happy path runs straight left to right; other branches go below", () => {
+    const p = proc(map, "pay-for-order");
+    const l = swimlaneLayout(map, p);
+    assert.deepEqual(l.happyPath, ["start", "pay", "ok", "paid", "receipt", "done"]);
+    assert.deepEqual(happyPath(p), l.happyPath);
+    const at = Object.fromEntries(l.nodes.map((n) => [n.id, n]));
+    for (let i = 1; i < l.happyPath.length; i++) assert.ok(at[l.happyPath[i]!]!.x > at[l.happyPath[i - 1]!]!.x);
+    assert.equal(at.unpaid!.row, 1);
+    assert.equal(at.unpaid!.col, at.ok!.col + 1);
+    const no = l.edges.find((e) => e.to === "unpaid")!;
+    assert.equal(no.label, "No");
+    assert.equal(no.happy, false);
+    assert.equal(l.edges.find((e) => e.to === "paid")!.label, "Yes");
+    assert.ok(l.edges.filter((e) => e.happy).length === l.happyPath.length - 1);
+  });
+
+  it("no two nodes overlap and everything fits", () => {
+    for (const [m, ids] of [
+      [map, map.processes.map((p) => p.id)],
+      [shop, shop.processes.map((p) => p.id)],
+    ] as const) {
+      for (const id of ids) {
+        const l = swimlaneLayout(m, proc(m, id));
+        for (let i = 0; i < l.nodes.length; i++) {
+          const a = l.nodes[i]!;
+          assert.ok(a.x - a.w / 2 >= l.laneHeader && a.x + a.w / 2 <= l.width && a.y + a.h / 2 <= l.height, `${id}/${a.id} fits`);
+          for (let j = i + 1; j < l.nodes.length; j++) {
+            const b = l.nodes[j]!;
+            const apart = Math.abs(a.x - b.x) >= (a.w + b.w) / 2 || Math.abs(a.y - b.y) >= (a.h + b.h) / 2;
+            assert.ok(apart, `${id}: ${a.id} and ${b.id} overlap`);
+          }
+        }
+      }
+    }
+  });
+
+  it("loops back underneath instead of through boxes", () => {
+    const m = clone(map);
+    const p = proc(m, "pay-for-order");
+    p.nodes.find((n) => n.id === "unpaid")!.type = "step";
+    p.nodes.find((n) => n.id === "unpaid")!.next = ["pay"];
+    const l = swimlaneLayout(m, p);
+    const back = l.edges.find((e) => e.from === "unpaid" && e.to === "pay")!;
+    assert.ok(back.back);
+    const lowest = Math.max(...l.nodes.map((n) => n.y + n.h / 2));
+    assert.ok(back.points.some((pt) => pt.y > lowest));
+    assert.ok(l.height >= Math.max(...back.points.map((pt) => pt.y)));
+  });
+
+  it("plays the happy path, or the picked branch", () => {
+    const p = proc(map, "pay-for-order");
+    assert.deepEqual(playPath(p, {}), ["start", "pay", "ok", "paid", "receipt", "done"]);
+    assert.deepEqual(playPath(p, { ok: "unpaid" }), ["start", "pay", "ok", "unpaid"]);
+  });
+
+  it("finds the processes that use a trace", () => {
+    assert.deepEqual(processesUsingTrace(map, "stripe-webhook").map((p) => p.id), ["pay-for-order"]);
+    assert.deepEqual(processesUsingTrace(shop, "stripe-payment-webhook").map((p) => p.id), ["customer-buys"]);
+  });
+
+  it("shop: 'Customer buys their cart' has a decision with both branches and links to the webhook trace", () => {
+    const p = proc(shop, "customer-buys");
+    const l = swimlaneLayout(shop, p);
+    assert.deepEqual(l.lanes.map((x) => x.name), ["Customer", "System"]);
+    const branches = l.edges.filter((e) => e.from === "paid").map((e) => e.label);
+    assert.deepEqual(branches, ["Yes", "No"]);
+    const mark = p.nodes.find((n) => n.id === "mark-paid")!;
+    assert.deepEqual(mark.implementedBy, [{ trace: "stripe-payment-webhook", steps: [1, 2] }]);
+  });
+});
+
+describe("trace on the architecture map", () => {
+  it("maps each step to its containers-level connection, with step numbers", async () => {
+    const { architectureGraph, traceEdgesL1 } = await import("../src/shared/arch.js");
+    const map = sampleMap();
+    const t = traceEdgesL1(map, "stripe-webhook");
+    assert.deepEqual([...t.edges.entries()], [
+      ["a:stripe-events>c:api:webhook", [1]],
+      ["c:api>c:postgres:db", [2]],
+      ["c:api>c:redis:queue", [3]],
+      ["c:redis>c:worker:queue", [4]],
+      ["c:worker>c:ses:email", [5]],
+    ]);
+    const ids = new Set(architectureGraph(map, 1).edges.map((e) => e.id));
+    for (const id of t.edges.keys()) assert.ok(ids.has(id), `${id} is drawn at L1`);
+    assert.equal(t.stepEdge.get(4), "c:redis>c:worker:queue");
+  });
+});

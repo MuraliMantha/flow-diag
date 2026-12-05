@@ -32,7 +32,7 @@ args = ["-y", "flow-diag", "mcp"]
 Optionally add a line to the project's `AGENTS.md` so Codex reaches for it:
 
 ```markdown
-To explain architecture or how a feature works, use the flow-diag MCP tools (get_coverage, save_inventory, save_map, save_flow, open_map).
+To explain architecture or how a feature works, use the flow-diag MCP tools (start with get_status; it says what to do next).
 ```
 
 ## Cursor
@@ -75,4 +75,4 @@ Run `npx -y flow-diag mcp` as a stdio server. Clients that support MCP prompts s
 
 > Map this project with flow-diag.
 
-The server's own instructions tell the agent to inventory every entry point, trace journeys until all are covered, and resume from `get_coverage` if a run stops.
+The server's own instructions walk the agent through the phases: architecture, inventory, traces until every entry point is covered, then business processes. If a run stops, the next one resumes from `get_status`.

@@ -6,7 +6,7 @@ import path from "node:path";
 import { after, before, describe, it } from "node:test";
 import { startServer, type ViewerServer } from "../src/server.js";
 import { projectId, writeMap } from "../src/store.js";
-import { sampleMap } from "./fixtures.js";
+import { sampleMap, sampleMapV1 } from "./fixtures.js";
 
 let tmp: string;
 let project: string;
@@ -77,14 +77,23 @@ describe("viewer server", () => {
     };
     assert.equal(list.projects.length, 1);
     assert.equal(list.projects[0]!.status, "ok");
-    assert.equal(list.projects[0]!.modules, 6);
+    assert.equal(list.projects[0]!.modules, 11);
 
     const map = (await (await fetch(`${server.url}/api/map/${focusBody.projectId}`)).json()) as {
       status: string;
       map: { modules: unknown[] };
     };
     assert.equal(map.status, "ok");
-    assert.equal(map.map.modules.length, 6);
+    assert.equal(map.map.modules.length, 4);
+  });
+
+  it("passes a v2 focus (view, id, level) to the open tabs, and rejects bad values", async () => {
+    const post = (body: unknown) =>
+      fetch(`${server.url}/api/focus`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+    const ok = (await (await post({ projectDir: project, view: "architecture", id: "api", level: 2 })).json()) as Record<string, unknown>;
+    assert.deepEqual([ok.view, ok.id, ok.level], ["architecture", "api", 2]);
+    assert.equal((await post({ projectDir: project, view: "map" })).status, 400);
+    assert.equal((await post({ projectDir: project, level: 7 })).status, 400);
   });
 
   it("requires JSON and same origin for writes", async () => {
@@ -114,6 +123,45 @@ describe("viewer server", () => {
     const { value } = await reader.read();
     assert.match(new TextDecoder().decode(value), /event: hello/);
     controller.abort();
+  });
+});
+
+describe("refs and compare", () => {
+  const id = () => projectId(project);
+  const post = (body: unknown, headers: Record<string, string> = {}) =>
+    fetch(`${server.url}/api/compare/${id()}`, { method: "POST", headers: { "Content-Type": "application/json", ...headers }, body: JSON.stringify(body) });
+
+  it("reports stale code references (the sample's files do not exist)", async () => {
+    const res = await fetch(`${server.url}/api/refs/${id()}`);
+    assert.equal(res.status, 200);
+    const body = (await res.json()) as { checked: number; stale: Array<{ where: string; ref: string; problem: string }> };
+    assert.ok(body.checked > 5);
+    assert.ok(body.stale.some((s) => s.ref === "server/routes.ts:10" && s.problem === "file not found"));
+    const again = (await (await fetch(`${server.url}/api/refs/${id()}`)).json()) as { checked: number };
+    assert.equal(again.checked, body.checked);
+  });
+
+  it("parses an uploaded map (v1 maps are upgraded) and rejects bad ones readably", async () => {
+    const ok = await post({ source: "file", name: "old.json", content: JSON.stringify(sampleMapV1()) });
+    assert.equal(ok.status, 200);
+    const body = (await ok.json()) as { label: string; before: { schemaVersion: number; traces: unknown[] } };
+    assert.equal(body.label, "old.json");
+    assert.equal(body.before.schemaVersion, 2);
+    assert.equal(body.before.traces.length, 1);
+    const bad = await post({ source: "file", name: "x.json", content: "{nope" });
+    assert.equal(bad.status, 422);
+    assert.match(((await bad.json()) as { error: string }).error, /not valid JSON/);
+    assert.equal((await post({ source: "nope" })).status, 400);
+  });
+
+  it("explains when there is no git history, and refuses odd revisions and other origins", async () => {
+    const res = await post({ source: "git", ref: "HEAD" });
+    assert.equal(res.status, 422);
+    assert.match(((await res.json()) as { error: string }).error, /^No map at HEAD/);
+    const odd = await post({ source: "git", ref: "--output=x" });
+    assert.equal(odd.status, 422);
+    assert.match(((await odd.json()) as { error: string }).error, /Not a git revision/);
+    assert.equal((await post({ source: "git" }, { Origin: "http://evil.example" })).status, 403);
   });
 });
 

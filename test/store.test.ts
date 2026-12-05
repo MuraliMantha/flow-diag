@@ -13,7 +13,7 @@ import {
   resolveProjectRoot,
   writeMap,
 } from "../src/store.js";
-import { sampleMap } from "./fixtures.js";
+import { sampleMap, sampleMapV1 } from "./fixtures.js";
 
 let tmp: string;
 let project: string;
@@ -55,9 +55,28 @@ describe("map files", () => {
   it("refuses an invalid map and keeps the previous file", async () => {
     const before = await readFile(mapPath(project), "utf8");
     const bad = sampleMap();
-    bad.flows[0]!.steps[0]!.module = "nope";
+    bad.traces[0]!.steps[0]!.to = "nope";
     const written = await writeMap(project, bad);
     assert.equal(written.ok, false);
+    assert.equal(await readFile(mapPath(project), "utf8"), before);
+  });
+
+  it("reads a v1 file as v2 and reports the migration, without rewriting it", async () => {
+    const old = path.join(tmp, "v1");
+    await mkdir(path.join(old, ".flow-diag"), { recursive: true });
+    const raw = JSON.stringify(sampleMapV1());
+    await writeFile(mapPath(old), raw, "utf8");
+    const result = await readMap(old);
+    assert.ok(result.status === "ok" && result.map.schemaVersion === 2 && result.migrated?.from === 1);
+    assert.equal(await readFile(mapPath(old), "utf8"), raw);
+  });
+
+  it("skips the write when nothing changed", async () => {
+    const read = await readMap(project);
+    assert.ok(read.status === "ok");
+    const before = await readFile(mapPath(project), "utf8");
+    const again = await writeMap(project, read.map, "other-generator");
+    assert.ok(again.ok && again.changed === false);
     assert.equal(await readFile(mapPath(project), "utf8"), before);
   });
 

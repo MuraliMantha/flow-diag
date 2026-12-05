@@ -1,7 +1,7 @@
 {
   "name": "flow-diag",
-  "version": "0.2.0",
-  "description": "See how your app actually works: an interactive module map with step-by-step request walkthroughs, written by your AI coding agent and viewed in your browser.",
+  "version": "1.0.0-rc.1",
+  "description": "See how your app actually works: architecture, technical traces and business processes in three linked views, written by your AI coding agent and viewed in your browser.",
   "keywords": [
     "architecture",
     "diagram",
@@ -45,10 +45,12 @@
   },
   "devDependencies": {
     "@modelcontextprotocol/sdk": "^1.32.2",
+    "@playwright/test": "^1.49.1",
     "@types/node": "^24.0.0",
     "@types/react": "^19.3.3",
     "@types/react-dom": "^19.3.0",
     "@vitejs/plugin-react": "^6.3.0",
+    "elkjs": "^0.10.2",
     "esbuild": "^0.28.2",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",

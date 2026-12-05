@@ -10,6 +10,8 @@ import {
   registerProject,
   resolveProjectRoot,
 } from "./store.js";
+import { parseMapText, readGitMap } from "./export.js";
+import { checkRefs, type RefReport } from "./refs.js";
 import { PRODUCT, VERSION } from "./version.js";
 
 export interface ServerOptions {
@@ -26,6 +28,10 @@ export interface ViewerServer {
 }
 
 const MAX_BODY = 16 * 1024;
+/** An older map sent for comparison. */
+const MAX_COMPARE_BODY = 32 * 1024 * 1024;
+/** Re-check code references at most every 30 s while the map is unchanged (the code may change). */
+const REFS_TTL_MS = 30_000;
 const POLL_MS = 1500;
 const HEARTBEAT_MS = 25_000;
 
@@ -81,7 +87,7 @@ function send(res: http.ServerResponse, status: number, body: unknown, headers: 
   res.end(text);
 }
 
-async function readJson(req: http.IncomingMessage): Promise<unknown> {
+async function readJson(req: http.IncomingMessage, limit = MAX_BODY): Promise<unknown> {
   const type = req.headers["content-type"] ?? "";
   if (!type.toLowerCase().startsWith("application/json")) {
     throw new HttpError(415, "Content-Type must be application/json");
@@ -90,7 +96,7 @@ async function readJson(req: http.IncomingMessage): Promise<unknown> {
   let size = 0;
   for await (const chunk of req) {
     size += (chunk as Buffer).length;
-    if (size > MAX_BODY) throw new HttpError(413, "Request body too large");
+    if (size > limit) throw new HttpError(413, "Request body too large");
     chunks.push(chunk as Buffer);
   }
   if (size === 0) return {};
@@ -104,6 +110,18 @@ async function readJson(req: http.IncomingMessage): Promise<unknown> {
 function optionalString(value: unknown, field: string): string | undefined {
   if (value === undefined || value === null || value === "") return undefined;
   if (typeof value !== "string" || value.length > 1000) throw new HttpError(400, `${field} must be a string`);
+  return value;
+}
+
+function optionalView(value: unknown): "architecture" | "process" | "trace" | undefined {
+  if (value === undefined || value === null || value === "") return undefined;
+  if (value === "architecture" || value === "process" || value === "trace") return value;
+  throw new HttpError(400, "view must be 'architecture', 'process' or 'trace'");
+}
+
+function optionalLevel(value: unknown): number | undefined {
+  if (value === undefined || value === null) return undefined;
+  if (typeof value !== "number" || !Number.isInteger(value) || value < 0 || value > 4) throw new HttpError(400, "level must be an integer from 0 to 4");
   return value;
 }
 
@@ -190,12 +208,14 @@ export async function startServer(options: ServerOptions): Promise<ViewerServer>
           root: p.root,
           status: result.status,
           modifiedAt: result.status === "ok" ? result.modifiedAt : undefined,
-          modules: result.status === "ok" ? result.map.modules.length : 0,
-          flows: result.status === "ok" ? result.map.flows.length : 0,
+          modules: result.status === "ok" ? result.map.containers.length + result.map.modules.length : 0,
+          flows: result.status === "ok" ? result.map.traces.length : 0,
         };
       }),
     );
   }
+
+  const refsCache = new Map<string, { key: string; at: number; report: Promise<RefReport> }>();
 
   async function findProject(id: string) {
     const project = (await listProjects()).find((p) => p.id === id);
@@ -251,6 +271,40 @@ export async function startServer(options: ServerOptions): Promise<ViewerServer>
       return;
     }
 
+    if (method === "GET" && parts[1] === "refs" && parts.length === 3) {
+      const project = await findProject(parts[2]!);
+      const result = await readMap(project.root);
+      if (result.status !== "ok") throw new HttpError(409, "The map is missing or invalid");
+      const hit = refsCache.get(project.id);
+      const fresh = hit && hit.key === result.modifiedAt && Date.now() - hit.at < REFS_TTL_MS;
+      const entry = fresh ? hit : { key: result.modifiedAt, at: Date.now(), report: checkRefs(project.root, result.map) };
+      if (!fresh) {
+        refsCache.set(project.id, entry);
+        entry.report.catch(() => refsCache.delete(project.id));
+      }
+      send(res, 200, await entry.report);
+      return;
+    }
+
+    if (method === "POST" && parts[1] === "compare" && parts.length === 3) {
+      assertSameOrigin(req);
+      const project = await findProject(parts[2]!);
+      const body = (await readJson(req, MAX_COMPARE_BODY)) as Record<string, unknown>;
+      try {
+        if (body.source === "git") {
+          const ref = optionalString(body.ref, "ref") ?? "HEAD";
+          send(res, 200, { label: `git ${ref}`, before: await readGitMap(project.root, ref) });
+        } else if (body.source === "file" && typeof body.content === "string") {
+          const name = optionalString(body.name, "name") ?? "file";
+          send(res, 200, { label: name, before: parseMapText(body.content, name) });
+        } else throw new HttpError(400, "source must be 'git' or 'file' (with content)");
+      } catch (err) {
+        if (err instanceof HttpError) throw err;
+        throw new HttpError(422, (err as Error).message);
+      }
+      return;
+    }
+
     if (method === "POST" && parts[1] === "focus" && parts.length === 2) {
       assertSameOrigin(req);
       const body = (await readJson(req)) as Record<string, unknown>;
@@ -273,6 +327,9 @@ export async function startServer(options: ServerOptions): Promise<ViewerServer>
         projectId,
         flowId: optionalString(body.flowId, "flowId"),
         moduleId: optionalString(body.moduleId, "moduleId"),
+        view: optionalView(body.view),
+        id: optionalString(body.id, "id"),
+        level: optionalLevel(body.level),
       };
       broadcast("projects", {});
       broadcast("focus", focus);

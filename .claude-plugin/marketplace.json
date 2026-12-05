@@ -8,7 +8,7 @@
     {
       "name": "flow-diag",
       "source": "./plugin/flow-diag",
-      "description": "Map your project's architecture and walk requests through its real modules in an interactive browser view."
+      "description": "Map your project in three linked views: architecture (deployed containers, business domains, modules), technical traces of every request, job and webhook, and business processes, written by your AI coding agent and validated on every save."
     }
   ]
 }
