@@ -54,19 +54,7 @@ describe("MCP server v2", () => {
 
   it("lists the v2 tools and the prompt", async () => {
     const { tools } = await client.listTools();
-    assert.deepEqual(tools.map((t) => t.name).sort(), [
-      "check_refs",
-      "delete",
-      "export",
-      "get_map",
-      "get_status",
-      "ignore_entries",
-      "open_map",
-      "save_architecture",
-      "save_inventory",
-      "save_process",
-      "save_trace",
-    ]);
+    assert.deepEqual(tools.map((t) => t.name).sort(), ["check_refs", "delete", "explain", "export", "get_map", "get_status", "ignore_entries", "impact", "mark_checked", "open_map", "refresh_links", "save_architecture", "save_inventory", "save_process", "save_trace"]);
     const { prompts } = await client.listPrompts();
     assert.ok(prompts.some((p) => p.name === "map_project"));
   });
@@ -152,6 +140,18 @@ describe("MCP server v2", () => {
     assert.match(md, /ARCHITECTURE\.md/);
     const doc = await readFile(path.join(project, ".flow-diag", "export", "ARCHITECTURE.md"), "utf8");
     assert.match(doc, /^# Shop: architecture/);
+  });
+
+  it("explains, reports impact, repairs links and marks code as checked", async () => {
+    assert.match(await ok("explain", { query: "checkout" }), /Where in the code:/);
+    assert.match(await ok("explain", { query: "zebra crossing" }), /^Unknown/);
+    const impact = await ok("impact", { files: ["nowhere/at/all.ts"] });
+    assert.match(impact, /Impact unknown[\s\S]*nowhere\/at\/all\.ts/);
+    assert.ok((await call("impact", { files: ["../outside.ts"] })).isError);
+    assert.match(await ok("refresh_links", { dry_run: true }), /Can move \d+ links?/);
+    assert.ok((await call("mark_checked", { traces: ["nope"] })).isError);
+    assert.match(await ok("mark_checked", { traces: ["checkout"] }), /not in git/);
+    assert.match(await ok("export", { format: "checklist", id: "pay-for-order" }), /^# Test checklist[\s\S]*- \[ \]/);
   });
 
   it("deletes with reference checks", async () => {

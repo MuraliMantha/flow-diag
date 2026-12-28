@@ -49,7 +49,7 @@ export const GlobalSearch = forwardRef<HTMLInputElement, Props>(function GlobalS
           aria-expanded={show}
           aria-controls="gsearch-results"
           aria-activedescendant={show && flat[active] ? `gs-${active}` : undefined}
-          placeholder="Search processes, traces, endpoints, files…"
+          placeholder="Search everything…"
           value={query}
           onChange={(e) => {
             setQuery(e.target.value);

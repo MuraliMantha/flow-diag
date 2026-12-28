@@ -221,6 +221,14 @@ export const mapShape = z.object({
   processes: z.array(processSchema).max(LIMITS.processes).default([]),
   traces: z.array(traceSchema).max(LIMITS.traces).default([]),
   inventory: z.array(inventoryEntrySchema).max(LIMITS.inventory).default([]),
+  checked: z
+    .object({
+      at: z.string().max(40),
+      commits: z.record(z.string().max(300), z.string().regex(/^[0-9a-f]{7,64}$/)),
+      traces: z.record(idSchema, z.string().max(40)).optional(),
+    })
+    .optional()
+    .describe("Written by the tools: the commit(s) the map was last checked against, and code paths re-checked since."),
   generatedAt: z.string().max(40).optional(),
   generator: z.string().max(80).optional(),
 });

@@ -3,8 +3,10 @@ import type { FlowMap, Trace } from "../../../src/shared/schema";
 import { sequenceLayout, type SeqRow } from "../../../src/shared/sequence";
 import { edgeFamily, tone } from "../arch/ArchitectureView";
 import { iconKey, KindIcon } from "../arch/KindIcon";
-import { usePanZoom } from "../arch/usePanZoom";
-import { FitIcon, MinusIcon, PlusIcon } from "../components/Icons";
+import { usePanZoom, useZoomKeys } from "../arch/usePanZoom";
+import { useDrawerWidth } from "../components/Workspace";
+import { ZoomControls } from "../components/ZoomControls";
+import { prefersReducedMotion } from "../util";
 
 interface Props {
   map: FlowMap;
@@ -17,43 +19,25 @@ interface Props {
   fitKey: string;
 }
 
-/** Step labels are 13px; never open a trace with them below 12px on screen. */
-const READABLE_ZOOM = 12 / 13;
-const HEAD_H = 48;
-
-/** Cut a label to roughly the room it has (6.6px per character at 12px). */
-const clip = (s: string, px: number) => {
-  const max = Math.max(8, Math.floor(px / 6.6));
-  return s.length > max ? `${s.slice(0, max - 1)}…` : s;
-};
+const HEAD_H = 52;
 
 export function TraceView({ map, trace, step, highlight, onStep, fitKey }: Props) {
-  const lay = useMemo(() => sequenceLayout(map, trace), [map, trace]);
   const pz = usePanZoom();
+  const { open, refit, room } = pz;
+  const lay = useMemo(() => sequenceLayout(map, trace, room ? room - 16 : undefined), [map, trace, room]);
+  const drawer = useDrawerWidth();
+  const [legendOpen, setLegendOpen] = useState(false);
   const fitted = useRef<string | null>(null);
   const [scroll, setScroll] = useState({ left: 0, top: 0 });
   const marked = useMemo(() => new Set(highlight), [highlight]);
 
   useLayoutEffect(() => {
-    if (fitted.current === fitKey) return;
-    fitted.current = fitKey;
-    pz.fit(lay.width, lay.height, READABLE_ZOOM, "start");
-  }, [fitKey, lay, pz]);
-
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
-      const t = e.target as HTMLElement | null;
-      if (t && (t.isContentEditable || ["INPUT", "TEXTAREA", "SELECT"].includes(t.tagName))) return;
-      if (e.ctrlKey || e.metaKey || e.altKey) return;
-      if (e.key === "+" || e.key === "=") pz.zoomAround(pz.zoom * 1.2);
-      else if (e.key === "-" || e.key === "_") pz.zoomAround(pz.zoom / 1.2);
-      else if (e.key === "0") pz.fit(lay.width, lay.height, undefined, "start");
-      else return;
-      e.preventDefault();
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [pz, lay]);
+    if (fitted.current !== fitKey) {
+      fitted.current = fitKey;
+      open(lay.width, lay.height);
+    } else refit(lay.width, lay.height);
+  }, [fitKey, lay, open, refit]);
+  useZoomKeys(pz, lay.width, lay.height);
 
   // Keep the selected step (or the first marked one) on screen.
   const target = step ?? (highlight.length ? Math.min(...highlight) : null);
@@ -64,7 +48,7 @@ export function TraceView({ map, trace, step, highlight, onStep, fitKey }: Props
     const bottom = top + 90 * pz.zoom;
     const head = HEAD_H + 16;
     if (top - head < el.scrollTop || bottom > el.scrollTop + el.clientHeight) {
-      el.scrollTo({ top: Math.max(0, top - head - 40), behavior: "smooth" });
+      el.scrollTo({ top: Math.max(0, top - head - 40), behavior: prefersReducedMotion() ? "auto" : "smooth" });
     }
   }, [target, lay, pz.zoom, pz.viewportRef]);
 
@@ -93,9 +77,9 @@ export function TraceView({ map, trace, step, highlight, onStep, fitKey }: Props
           if (!(e.target as Element).closest(".seq-step, .seq-head")) onStep(null);
         }}
         role="region"
-        aria-label={`Sequence of ${trace.name}`}
+        aria-label={`How it works in code: ${trace.name}`}
       >
-        <div className="canvas-center">
+        <div className="canvas-center" style={{ paddingRight: drawer }}>
           <div style={{ width: lay.width * pz.zoom, height: lay.height * pz.zoom }}>
             <div className="canvas-content seq-content" style={{ width: lay.width, height: lay.height, transform: `scale(${pz.zoom})` }}>
               <svg className="seq-svg" width={lay.width} height={lay.height}>
@@ -134,10 +118,8 @@ export function TraceView({ map, trace, step, highlight, onStep, fitKey }: Props
                 {lay.frames.map((f, i) => (
                   <g key={`frame-${i}`} className="seq-frame">
                     <rect x={f.x0} y={f.y0} width={f.x1 - f.x0} height={f.y1 - f.y0} rx={6} />
-                    <path d={`M ${f.x0} ${f.y0 + 20} H ${f.x0 + Math.min(f.x1 - f.x0, f.label.length * 6.4 + 70)} l 8 -8 V ${f.y0}`} />
-                    <text x={f.x0 + 8} y={f.y0 + 14}>
-                      {clip(`only when ${f.label}`, f.x1 - f.x0 - 20)}
-                    </text>
+                    <path d={`M ${f.x0} ${f.y0 + 5 + f.lines.length * 15} H ${f.x0 + Math.min(f.x1 - f.x0 - 8, Math.max(...f.lines.map((l) => l.length)) * 6.6 + 14)} l 8 -8 V ${f.y0}`} />
+                    <Lines lines={f.lines} x={f.x0 + 8} y={f.y0 + 14 + (f.lines.length - 1) * 15} />
                   </g>
                 ))}
 
@@ -160,9 +142,7 @@ export function TraceView({ map, trace, step, highlight, onStep, fitKey }: Props
                     return (
                       <g key={`ret-${r.n}`} className={`seq-return${on ? " is-on" : ""}`}>
                         <line x1={r.x1} y1={r.y} x2={r.x2 + (r.x2 > r.x1 ? -2 : 2)} y2={r.y} markerEnd="url(#seq-open)" />
-                        <text x={left + Math.abs(r.x2 - r.x1) / 2} y={r.y - 6} textAnchor="middle">
-                          {clip(r.label, Math.abs(r.x2 - r.x1) - 16)}
-                        </text>
+                        <Lines lines={r.lines} x={left + Math.abs(r.x2 - r.x1) / 2} y={r.y - 6} anchor="middle" />
                       </g>
                     );
                   }
@@ -189,36 +169,31 @@ export function TraceView({ map, trace, step, highlight, onStep, fitKey }: Props
                     return (
                       <g key={`step-${r.n}`} className={cls} data-step={r.n} data-no-pan {...a11y}>
                         <title>{`${r.n}. ${s.label}`}</title>
-                        <rect className="seq-hit" x={x - 14} y={y0 - 22} width={lay.colWidth / 2 + 40} height={60} />
+                        <rect className="seq-hit" x={x - 14} y={y0 - 22} width={lay.colWidth / 2 + 40} height={Math.max(60, 30 + r.lines.length * 15)} />
                         <path className="seq-line" d={`M ${x} ${y0} H ${x + 40} V ${r.y} H ${x + 3}`} markerEnd={marker} />
                         <circle className="seq-num" cx={x - 16} cy={y0} r={10} />
                         <text className="seq-num-text" x={x - 16} y={y0 + 4} textAnchor="middle">
                           {r.n}
                         </text>
-                        <text className="seq-label" aria-hidden="true" x={x + 48} y={y0 + 18}>
-                          {clip(s.label, lay.colWidth / 2 - 16)}
-                        </text>
-                        {r.likely ? <Badge x={x + 48} y={y0 + 26} /> : null}
+                        <Lines className="seq-label" lines={r.lines} x={x + 48} y={y0 + 10 + (r.lines.length - 1) * 15} />
+                        {r.likely ? <Badge x={x + 48} y={y0 + 16 + (r.lines.length - 1) * 15} /> : null}
                       </g>
                     );
                   }
                   const right = r.x2 > r.x1;
                   const left = Math.min(r.x1, r.x2);
                   const span = Math.abs(r.x2 - r.x1);
-                  const label = clip(s.label, span - 40);
                   return (
                     <g key={`step-${r.n}`} className={cls} data-step={r.n} data-no-pan {...a11y}>
                       <title>{`${r.n}. ${s.label}${s.condition ? ` [only when ${s.condition}]` : ""}`}</title>
-                      <rect className="seq-hit" x={left} y={r.y - 30} width={span} height={40} />
+                      <rect className="seq-hit" x={left} y={r.y - 15 - r.lines.length * 15} width={span} height={25 + r.lines.length * 15} />
                       {r.likely ? <rect className="seq-likely-band" x={left + 4} y={r.y - 4} width={span - 8} height={8} rx={3} /> : null}
                       <line className="seq-line" x1={r.x1} y1={r.y} x2={r.x2 + (right ? -2 : 2)} y2={r.y} markerEnd={marker} />
                       <circle className="seq-num" cx={r.x1 + (right ? 16 : -16)} cy={r.y - 16} r={10} />
                       <text className="seq-num-text" x={r.x1 + (right ? 16 : -16)} y={r.y - 12} textAnchor="middle">
                         {r.n}
                       </text>
-                      <text className="seq-label" aria-hidden="true" x={left + span / 2 + (right ? 12 : -12)} y={r.y - 10} textAnchor="middle">
-                        {label}
-                      </text>
+                      <Lines className="seq-label" lines={r.lines} x={left + span / 2 + (right ? 12 : -12)} y={r.y - 10} anchor="middle" />
                       {r.likely ? <Badge x={left + span / 2 - 22} y={r.y + 6} /> : null}
                     </g>
                   );
@@ -226,7 +201,7 @@ export function TraceView({ map, trace, step, highlight, onStep, fitKey }: Props
               </svg>
 
               {lay.participants.map((p) => (
-                <ParticipantHead key={p.id} p={p} width={lay.colWidth - 24} top={6} />
+                <ParticipantHead key={p.id} p={p} width={lay.colWidth - 16} top={6} />
               ))}
             </div>
           </div>
@@ -249,26 +224,36 @@ export function TraceView({ map, trace, step, highlight, onStep, fitKey }: Props
         </div>
       ) : null}
 
-      <div className="seq-legend" aria-label="Legend">
-        <span><svg width="26" height="8" aria-hidden="true"><line x1="1" y1="4" x2="25" y2="4" className="seq-key seq-key-sync" /></svg>call, waits</span>
-        <span><svg width="26" height="8" aria-hidden="true"><line x1="1" y1="4" x2="25" y2="4" className="seq-key seq-key-async" /></svg>async, does not wait</span>
+      {legendOpen ? null : (
+        <button type="button" className="btn arch-legend-show" onClick={() => setLegendOpen(true)}>
+          What do the lines mean?
+        </button>
+      )}
+      <div className="seq-legend" aria-label="Legend" hidden={!legendOpen}>
+        <button type="button" className="icon-btn icon-btn-sm" onClick={() => setLegendOpen(false)} aria-label="Hide the legend">
+          ×
+        </button>
+        <span><svg width="26" height="8" aria-hidden="true"><line x1="1" y1="4" x2="25" y2="4" className="seq-key seq-key-sync" /></svg>asks and waits</span>
+        <span><svg width="26" height="8" aria-hidden="true"><line x1="1" y1="4" x2="25" y2="4" className="seq-key seq-key-async" /></svg>hands over, does not wait</span>
         <span><svg width="26" height="8" aria-hidden="true"><line x1="1" y1="4" x2="25" y2="4" className="seq-key seq-key-return" /></svg>answer</span>
         <span><span className="seq-badge-key">likely</span> not confirmed in code</span>
       </div>
 
-      <div className="zoom-controls" role="group" aria-label="Zoom">
-        <button type="button" className="icon-btn" onClick={() => pz.zoomAround(pz.zoom / 1.2)} aria-label="Zoom out" title="Zoom out (-)">
-          <MinusIcon />
-        </button>
-        <span className="zoom-value">{Math.round(pz.zoom * 100)}%</span>
-        <button type="button" className="icon-btn" onClick={() => pz.zoomAround(pz.zoom * 1.2)} aria-label="Zoom in" title="Zoom in (+)">
-          <PlusIcon />
-        </button>
-        <button type="button" className="icon-btn" onClick={() => pz.fit(lay.width, lay.height, undefined, "start")} aria-label="Fit to screen" title="Fit (0)">
-          <FitIcon />
-        </button>
-      </div>
+      <ZoomControls pz={pz} width={lay.width} height={lay.height} />
     </div>
+  );
+}
+
+/** Wrapped text that ends at `y` (the last line's baseline). Hidden from screen readers: the step itself has the full label. */
+function Lines({ lines, x, y, anchor, className }: { lines: string[]; x: number; y: number; anchor?: "middle"; className?: string }) {
+  return (
+    <text className={className} aria-hidden="true" textAnchor={anchor}>
+      {lines.map((l, i) => (
+        <tspan key={i} x={x} y={y - (lines.length - 1 - i) * 15}>
+          {l}
+        </tspan>
+      ))}
+    </text>
   );
 }
 

@@ -1,5 +1,5 @@
 import { useMemo } from "react";
-import { edgeDetails, LEVEL_NAMES, nodeDetails, type ArchEdge, type ArchGraph, type ArchNode, type ItemRef } from "../../../src/shared/arch";
+import { edgeDetails, LEVEL_NAMES, LEVEL_TERMS, nodeDetails, type ArchEdge, type ArchGraph, type ArchNode, type ItemRef } from "../../../src/shared/arch";
 import type { FlowMap } from "../../../src/shared/schema";
 import { CodeRef } from "../components/CodeRef";
 import { iconKey, KindIcon } from "./KindIcon";
@@ -18,27 +18,27 @@ interface Props {
 }
 
 const KIND_NAMES: Record<string, string> = {
-  frontend: "Frontend",
+  frontend: "App",
   service: "Service",
   realtime: "Realtime server",
-  worker: "Worker",
+  worker: "Background worker",
   scheduler: "Scheduler",
   database: "Database",
   cache: "Cache",
   queue: "Queue / broker",
   storage: "Storage",
-  external: "External system",
-  person: "Actor · person",
-  system: "Actor · schedule",
-  domain: "Domain",
-  module: "Module",
+  external: "Outside service",
+  person: "Person",
+  system: "Schedule",
+  domain: "Business area",
+  module: "Code module",
 };
 
 const LEVEL_HELP: Record<number, string> = {
-  0: "Who uses the system and which outside systems it depends on.",
-  1: "Everything that is deployed or runs, and how they talk. Double-click a container to see the business domains inside it.",
-  2: "Business domains inside the containers they run in. Double-click a domain to see its modules.",
-  3: "The modules of one domain, with the boxes they talk to.",
+  0: "Who uses the app, and which outside services it depends on.",
+  1: "Everything that runs, and what it talks to. Double-click a box with › to see the business areas inside it.",
+  2: "The parts of the business. Click one to see what it uses, double-click it to see its code modules.",
+  3: "The code modules of one business area, with everything they talk to.",
 };
 
 function entityOf(map: FlowMap, n: ArchNode) {
@@ -99,8 +99,8 @@ export function ArchInspector({ map, root, graph, selected, selectedEdge, onSele
           </h2>
           <p className="body">
             {edge.traces.length > 0
-              ? `${edge.hops} hop${edge.hops === 1 ? "" : "s"} in ${edge.traces.length} trace${edge.traces.length === 1 ? "" : "s"}.`
-              : "Declared in the map; no trace uses it yet."}
+              ? `Used by ${edge.traces.length} code path${edge.traces.length === 1 ? "" : "s"}.`
+              : "Declared in the map; no code path uses it yet."}
           </p>
           <div className="chips">
             {from ? (
@@ -114,8 +114,8 @@ export function ArchInspector({ map, root, graph, selected, selectedEdge, onSele
               </button>
             ) : null}
           </div>
-          <Links title="Processes" items={edgeInfo.processes} onOpen={onOpenProcess} />
-          <Links title="Traces" items={edgeInfo.traces} onOpen={onOpenTrace} />
+          <Links title="Journeys" items={edgeInfo.processes} onOpen={onOpenProcess} />
+          <Links title="In code" items={edgeInfo.traces} onOpen={onOpenTrace} />
         </section>
       </aside>
     );
@@ -143,7 +143,7 @@ export function ArchInspector({ map, root, graph, selected, selectedEdge, onSele
           {summary ? <p className="body">{summary}</p> : null}
           {node.drill ? (
             <button type="button" className="btn btn-quiet btn-drill" onClick={() => onNavigate(node.drill!.level, node.drill!.focus)}>
-              Open: {LEVEL_NAMES[node.drill.level].toLowerCase()} {node.drill.level === 1 ? "" : "inside"} ›
+              See {LEVEL_NAMES[node.drill.level].toLowerCase()} {node.drill.level === 1 ? "" : "inside"} ›
             </button>
           ) : null}
           {paths.length ? (
@@ -175,8 +175,8 @@ export function ArchInspector({ map, root, graph, selected, selectedEdge, onSele
         {inbound.length || outbound.length ? (
           <section className="panel">
             {[
-              ["Calls in", inbound, (e: ArchEdge) => e.from],
-              ["Calls out", outbound, (e: ArchEdge) => e.to],
+              ["Used by", inbound, (e: ArchEdge) => e.from],
+              ["Uses", outbound, (e: ArchEdge) => e.to],
             ].map(([title, groups, other]) =>
               (groups as Array<[string, ArchEdge[]]>).length ? (
                 <div key={title as string}>
@@ -204,8 +204,8 @@ export function ArchInspector({ map, root, graph, selected, selectedEdge, onSele
         ) : null}
 
         <section className="panel">
-          <Links title="Processes that touch this" items={details.processes} onOpen={onOpenProcess} />
-          <Links title="Traces" items={details.traces} onOpen={onOpenTrace} />
+          <Links title="Journeys that use this" items={details.processes} onOpen={onOpenProcess} />
+          <Links title="In code" items={details.traces} onOpen={onOpenTrace} />
           {details.entries.length ? (
             <>
               <h3 className="subhead">
@@ -224,34 +224,36 @@ export function ArchInspector({ map, root, graph, selected, selectedEdge, onSele
             </>
           ) : null}
           {details.processes.length === 0 && details.traces.length === 0 && details.entries.length === 0 ? (
-            <p className="body muted">No trace passes through this box yet.</p>
+            <p className="body muted">No code path goes through this yet.</p>
           ) : null}
         </section>
       </aside>
     );
   }
 
+  const inside = graph.focus ? [...map.domains, ...map.containers].find((x) => x.id === graph.focus) : undefined;
   const covered = map.inventory.filter((e) => e.ignored || map.traces.some((t) => t.covers.some((c) => c.kind === e.kind && c.name.toLowerCase() === e.name.toLowerCase()) || (t.entry && t.entry.kind === e.kind && t.entry.name.toLowerCase() === e.name.toLowerCase()))).length;
   return (
     <aside className="inspector" aria-label="Details">
       <section className="panel panel-hint">
-        <p className="eyebrow">Level {graph.level} · {LEVEL_NAMES[graph.level]}</p>
-        <h2 className="panel-title">{map.project.name}</h2>
+        <p className="eyebrow">{LEVEL_NAMES[graph.level]} <span className="term">{LEVEL_TERMS[graph.level]}</span></p>
+        <h2 className="panel-title">{inside?.name ?? map.project.name}</h2>
+        {(inside?.summary ?? map.project.description) ? <p className="body">{inside?.summary ?? map.project.description}</p> : null}
         <p className="body">{LEVEL_HELP[graph.level]}</p>
         <dl className="stats">
-          <div><dt>Containers</dt><dd>{map.containers.length}</dd></div>
-          <div><dt>Domains</dt><dd>{map.domains.length}</dd></div>
+          <div><dt>Running parts</dt><dd>{map.containers.length}</dd></div>
+          <div><dt>Areas</dt><dd>{map.domains.length}</dd></div>
           <div><dt>Modules</dt><dd>{map.modules.length}</dd></div>
-          <div><dt>Traces</dt><dd>{map.traces.length}</dd></div>
-          <div><dt>Processes</dt><dd>{map.processes.length}</dd></div>
-          <div><dt>Coverage</dt><dd>{covered}/{map.inventory.length}</dd></div>
+          <div><dt>Code paths</dt><dd>{map.traces.length}</dd></div>
+          <div><dt>Journeys</dt><dd>{map.processes.length}</dd></div>
+          <div><dt>Explained</dt><dd>{covered}/{map.inventory.length}</dd></div>
         </dl>
         <ul className="shortcut-list">
           <li>Click a box to focus it and its connections</li>
           <li>Double-click (or <kbd>Enter</kbd> twice) to open it</li>
           <li><kbd>Backspace</kbd> up a level, <kbd>Esc</kbd> clear</li>
           <li><kbd>+</kbd> <kbd>-</kbd> <kbd>0</kbd> zoom and fit</li>
-          <li>Hover a line to see the traces on it</li>
+          <li>Hover a line to see what uses it</li>
         </ul>
       </section>
     </aside>

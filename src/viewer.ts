@@ -28,19 +28,33 @@ export async function probe(port: number, timeoutMs = 1000): Promise<ProbeResult
   }
 }
 
+const PORTS_TO_TRY = 10;
+
+/** The running viewer at or just above a port, else the first free one. */
+export async function findPort(port: number): Promise<{ port: number; running: Extract<ProbeResult, { state: "running" }> | null }> {
+  let free: number | null = null;
+  for (let p = port; p < Math.min(port + PORTS_TO_TRY, 65536); p++) {
+    const got = await probe(p, 500);
+    if (got.state === "running") return { port: p, running: got };
+    if (got.state === "free") {
+      free ??= p;
+      // The usual port is free: nothing pushed the viewer further up, unless it was started while the port was taken.
+      if (p > port) break;
+    }
+  }
+  if (free === null) throw new Error(`Ports ${port} to ${port + PORTS_TO_TRY - 1} are all in use. Set FLOW_DIAG_PORT to a free one.`);
+  return { port: free, running: null };
+}
+
 /**
- * Make sure a viewer is listening on `port`, starting a detached one if not.
+ * Make sure a viewer is listening on `wanted` (or the next free port), starting a detached one if not.
  * The viewer outlives the agent session that started it, so one browser tab
  * keeps working across sessions and projects.
  */
-export async function ensureViewer(port: number): Promise<{ url: string; started: boolean; viewers: number }> {
-  const first = await probe(port);
-  if (first.state === "running") return { url: viewerUrl(port), started: false, viewers: first.viewers };
-  if (first.state === "taken") {
-    throw new Error(
-      `Port ${port} is in use by another program. Set FLOW_DIAG_PORT to a free port, or stop that program.`,
-    );
-  }
+export async function ensureViewer(wanted: number): Promise<{ url: string; port: number; started: boolean; viewers: number }> {
+  const found = await findPort(wanted);
+  const port = found.port;
+  if (found.running) return { url: viewerUrl(port), port, started: false, viewers: found.running.viewers };
 
   const entry = process.argv[1];
   if (!entry) throw new Error("Cannot locate the flow-diag CLI to start the viewer.");
@@ -55,7 +69,7 @@ export async function ensureViewer(port: number): Promise<{ url: string; started
   while (Date.now() < deadline) {
     await new Promise((r) => setTimeout(r, 200));
     const next = await probe(port, 500);
-    if (next.state === "running") return { url: viewerUrl(port), started: true, viewers: next.viewers };
+    if (next.state === "running") return { url: viewerUrl(port), port, started: true, viewers: next.viewers };
   }
   throw new Error(`The viewer did not start on port ${port} within 10 seconds.`);
 }

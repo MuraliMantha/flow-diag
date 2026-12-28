@@ -14,7 +14,9 @@ import type { FlowMap } from "./schema.js";
 
 export type ArchLevel = 0 | 1 | 2 | 3;
 export const ARCH_LEVELS: readonly ArchLevel[] = [0, 1, 2, 3];
-export const LEVEL_NAMES: Record<ArchLevel, string> = { 0: "Context", 1: "Containers", 2: "Domains", 3: "Modules" };
+/** Plain names for the levels; the technical term is shown next to them in grey. */
+export const LEVEL_NAMES: Record<ArchLevel, string> = { 0: "Big picture", 1: "What runs", 2: "Business areas", 3: "Code modules" };
+export const LEVEL_TERMS: Record<ArchLevel, string> = { 0: "context", 1: "containers", 2: "domains", 3: "modules" };
 
 export type ArchNodeType = "actor" | "system" | "container" | "domain" | "module";
 
@@ -270,6 +272,68 @@ export function architectureGraph(map: FlowMap, level: ArchLevel, focus?: string
   return { level: view.level, ...(view.focus ? { focus: view.focus } : {}), nodes: list, edges };
 }
 
+/**
+ * The "Business areas" view: every domain once, as a card, with what it uses
+ * around it. (architectureGraph level 2 without a focus repeats a domain in
+ * every container it runs in, which is right for a document but unreadable on
+ * a screen once a project has a dozen domains.)
+ */
+export function areasGraph(map: FlowMap): ArchGraph {
+  const l1 = architectureGraph(map, 1);
+  const journeys = new Map<string, number>();
+  for (const p of map.processes) journeys.set(p.area, (journeys.get(p.area) ?? 0) + 1);
+  const domainOf = new Map(map.modules.map((m) => [m.id, m.domain]));
+  const cards: ArchNode[] = map.domains.map((d) => {
+    const members = map.modules.filter((m) => m.domain === d.id).map((m) => m.id);
+    const n = journeys.get(d.id) ?? 0;
+    return {
+      id: `d:${d.id}`,
+      ref: d.id,
+      type: "domain",
+      kind: "domain",
+      name: d.name,
+      sub: n ? `${n} journey${n === 1 ? "" : "s"}` : `${members.length} module${members.length === 1 ? "" : "s"}`,
+      group: false,
+      external: false,
+      tier: 0,
+      drill: { level: 3, focus: d.id },
+      members,
+    };
+  });
+  const others = l1.nodes.filter((n) => n.type !== "system").map(({ parent: _p, ...n }) => (n.type === "container" ? { ...n, members: [n.ref] } : n));
+  const ids = new Set([...cards, ...others].map((n) => n.id));
+  const rep = (id: string): string | null => {
+    const d = domainOf.get(id) ?? (ids.has(`d:${id}`) ? id : undefined);
+    if (d) return ids.has(`d:${d}`) ? `d:${d}` : null;
+    return ids.has(`a:${id}`) ? `a:${id}` : ids.has(`c:${id}`) ? `c:${id}` : null;
+  };
+  const merged = new Map<string, ArchEdge>();
+  const add = (from: string | null, to: string | null, kind: EdgeKind, trace: string | null) => {
+    if (!from || !to || from === to || kind === "return") return;
+    const id = `${from}>${to}:${kind}`;
+    const e = merged.get(id) ?? { id, from, to, kind, traces: [], hops: 0, declared: false, label: kind };
+    if (trace) {
+      if (!e.traces.includes(trace)) e.traces.push(trace);
+      e.hops++;
+    } else e.declared = true;
+    merged.set(id, e);
+  };
+  for (const t of map.traces) for (const s of t.steps) add(rep(s.from), rep(s.to), s.kind, t.id);
+  for (const e of map.edges) add(rep(e.from), rep(e.to), e.kind, null);
+  const edges = [...merged.values()]
+    .map((e) => ({ ...e, traces: [...e.traces].sort(), label: e.traces.length ? `${e.kind} · ${e.traces.length}` : e.kind }))
+    .sort((a, b) => (a.id < b.id ? -1 : 1));
+  return { level: 2, nodes: [...cards, ...others].sort((a, b) => (a.id < b.id ? -1 : 1)), edges };
+}
+
+/** The graph the viewer draws for a level. */
+export function viewerGraph(map: FlowMap, level: ArchLevel, focus?: string): ArchGraph {
+  const view = resolveView(map, level, focus);
+  if (view.level === 2 && !view.focus) return areasGraph(map);
+  const g = architectureGraph(map, view.level, view.focus);
+  return { ...g, nodes: g.nodes.map((n) => (n.type === "domain" && n.sub === "domain" ? { ...n, sub: "business area" } : n)) };
+}
+
 export interface Crumb {
   label: string;
   level: ArchLevel;
@@ -279,14 +343,14 @@ export interface Crumb {
 /** Breadcrumb for a view; the last crumb is the current one. */
 export function breadcrumb(map: FlowMap, level: ArchLevel, focus?: string): Crumb[] {
   const view = resolveView(map, level, focus);
-  const crumbs: Crumb[] = [{ label: "Context", level: 0 }];
-  if (view.level >= 1) crumbs.push({ label: "Containers", level: 1 });
+  const crumbs: Crumb[] = [{ label: LEVEL_NAMES[0], level: 0 }];
+  if (view.level >= 1) crumbs.push({ label: LEVEL_NAMES[1], level: 1 });
   if (view.level === 2) {
     const c = view.focus ? map.containers.find((x) => x.id === view.focus) : undefined;
-    crumbs.push(c ? { label: c.name, level: 2, focus: c.id } : { label: "Domains", level: 2 });
+    crumbs.push(c ? { label: c.name, level: 2, focus: c.id } : { label: LEVEL_NAMES[2], level: 2 });
   }
   if (view.level === 3) {
-    crumbs.push({ label: "Domains", level: 2 });
+    crumbs.push({ label: LEVEL_NAMES[2], level: 2 });
     const d = map.domains.find((x) => x.id === view.focus);
     crumbs.push({ label: d?.name ?? view.focus ?? "", level: 3, ...(view.focus ? { focus: view.focus } : {}) });
   }

@@ -2,7 +2,7 @@
 name: map
 description: Map this project with flow-diag as three linked views (architecture from deployed containers down to modules, technical traces of every page, endpoint, job, webhook and consumer, and business processes in plain words), then open it in the browser. Resumes where the last run stopped. Use when the user wants to understand, explain, document or visualise how the project works, its architecture, its business flows, or how a request flows through the code.
 argument-hint: "[area to map, e.g. billing]"
-allowed-tools: Read Grep Glob mcp__plugin_flow-diag_flow-diag__get_status mcp__plugin_flow-diag_flow-diag__get_map mcp__plugin_flow-diag_flow-diag__save_architecture mcp__plugin_flow-diag_flow-diag__save_inventory mcp__plugin_flow-diag_flow-diag__save_trace mcp__plugin_flow-diag_flow-diag__save_process mcp__plugin_flow-diag_flow-diag__ignore_entries mcp__plugin_flow-diag_flow-diag__delete mcp__plugin_flow-diag_flow-diag__check_refs mcp__plugin_flow-diag_flow-diag__open_map
+allowed-tools: Read Grep Glob mcp__plugin_flow-diag_flow-diag__get_status mcp__plugin_flow-diag_flow-diag__get_map mcp__plugin_flow-diag_flow-diag__save_architecture mcp__plugin_flow-diag_flow-diag__save_inventory mcp__plugin_flow-diag_flow-diag__save_trace mcp__plugin_flow-diag_flow-diag__save_process mcp__plugin_flow-diag_flow-diag__ignore_entries mcp__plugin_flow-diag_flow-diag__delete mcp__plugin_flow-diag_flow-diag__check_refs mcp__plugin_flow-diag_flow-diag__open_map mcp__plugin_flow-diag_flow-diag__refresh_links mcp__plugin_flow-diag_flow-diag__mark_checked
 ---
 
 # Map this project with flow-diag
@@ -24,6 +24,8 @@ Work through every phase without stopping to ask for permission. Coverage is the
 Worked examples of every tool call, for two common stacks: [Django + Celery](references/example-django-celery.md) and [Next.js + Express](references/example-nextjs-express.md). Read the one closest to this project before phase 1.
 
 ## Phase 0: Resume
+
+If the map is complete and only the code moved on, use `/flow-diag:refresh` instead.
 
 Call `get_status`. It lists each phase as done or not, the coverage per area, and what to do next. Continue from the first incomplete phase. Keep existing ids stable: rename by changing `name`, never `id`.
 
@@ -114,9 +116,10 @@ A process can only be saved once its area has at least one trace.
 
 ## Phase 8: Check and show
 
-1. Run `check_refs` and fix every stale reference it lists (re-read the code; update the trace with the new line, or downgrade the step to `likely`).
-2. Call `open_map` with `view: "architecture"` and `level: 1`, or with `view: "process"` and the most important process id.
-3. Report to the user, briefly: coverage per area (covered/total), the number of processes and traces, how many steps are `likely`, and anything you could not confirm. If you had to stop early, say what remains: the next run resumes from `get_status`.
+1. Run `refresh_links`, then `check_refs`, and fix every stale reference it lists (re-read the code; update the trace with the new line, or downgrade the step to `likely`).
+2. Once every phase is complete and you have read the code behind every trace in this run, call `mark_checked` without ids: it records the commit the map is true for.
+3. Call `open_map` with `view: "architecture"` and `level: 1`, or with `view: "process"` and the most important process id.
+4. Report to the user, briefly: coverage per area (covered/total), the number of processes and traces, how many steps are `likely`, and anything you could not confirm. If you had to stop early, say what remains: the next run resumes from `get_status`.
 
 ## Writing rules
 

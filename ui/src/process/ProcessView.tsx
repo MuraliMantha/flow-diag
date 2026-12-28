@@ -1,9 +1,11 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { FlowMap, Process } from "../../../src/shared/schema";
-import { swimlaneLayout, type LaneNode } from "../../../src/shared/swimlane";
+import { nodePath, swimlaneLayout, type LaneNode } from "../../../src/shared/swimlane";
 import { KindIcon } from "../arch/KindIcon";
-import { usePanZoom } from "../arch/usePanZoom";
-import { FitIcon, MinusIcon, PlusIcon } from "../components/Icons";
+import { usePanZoom, useZoomKeys } from "../arch/usePanZoom";
+import { useDrawerWidth } from "../components/Workspace";
+import { ZoomControls } from "../components/ZoomControls";
+import { prefersReducedMotion } from "../util";
 
 interface Props {
   map: FlowMap;
@@ -12,17 +14,9 @@ interface Props {
   /** The path being played (happy path or the picked branches). */
   path: string[];
   onSelect: (id: string | null) => void;
+  /** Show every way it can fail, or fold them behind "+2 ways this can fail". */
+  showFailures: boolean;
   fitKey: string;
-}
-
-/** Step labels are 13px; never open a process with them below 12px on screen. */
-const READABLE_ZOOM = 12 / 13;
-
-function shape(n: LaneNode) {
-  const { x, y, w, h } = n;
-  if (n.type === "start" || n.type === "end") return <circle cx={x} cy={y} r={w / 2} />;
-  if (n.type === "decision") return <polygon points={`${x},${y - h / 2} ${x + w / 2},${y} ${x},${y + h / 2} ${x - w / 2},${y}`} />;
-  return <rect x={x - w / 2} y={y - h / 2} width={w} height={h} rx={n.type === "wait" ? h / 2 : 10} />;
 }
 
 const TYPE_NAME: Record<LaneNode["type"], string> = {
@@ -34,48 +28,48 @@ const TYPE_NAME: Record<LaneNode["type"], string> = {
   failure: "Failure",
 };
 
-export function ProcessView({ map, process, selected, path, onSelect, fitKey }: Props) {
-  const lay = useMemo(() => swimlaneLayout(map, process), [map, process]);
+export function ProcessView({ map, process, selected, path, onSelect, showFailures, fitKey }: Props) {
+  const [opened, setOpened] = useState<ReadonlySet<string>>(new Set());
+  useEffect(() => setOpened(new Set()), [process.id, showFailures]);
+  const lay = useMemo(() => {
+    if (showFailures) return swimlaneLayout(map, process);
+    const base = swimlaneLayout(map, process, { open: opened });
+    // Never leave the selected step (from a link, a search or a picked branch) hidden.
+    const need = selected ? base.folds.filter((f) => !f.open && f.nodes.includes(selected)).map((f) => f.from) : [];
+    return need.length ? swimlaneLayout(map, process, { open: new Set([...opened, ...need]) }) : base;
+  }, [map, process, opened, showFailures, selected]);
   const pz = usePanZoom();
+  const { open, refit, room } = pz;
   const fitted = useRef<string | null>(null);
-  const [scrollLeft, setScrollLeft] = useState(0);
+  const [scrollTop, setScrollTop] = useState(0);
   const byId = useMemo(() => new Map(process.nodes.map((n) => [n.id, n])), [process]);
   const onPath = useMemo(() => new Set(path), [path]);
   const pathEdges = useMemo(() => new Set(path.slice(1).map((id, i) => `${path[i]}>${id}`)), [path]);
   const reached = selected && onPath.has(selected) ? new Set(path.slice(0, path.indexOf(selected) + 1)) : null;
+  const drawer = useDrawerWidth();
 
   useLayoutEffect(() => {
-    if (fitted.current === fitKey) return;
-    fitted.current = fitKey;
-    pz.fit(lay.width, lay.height, READABLE_ZOOM, "start");
-  }, [fitKey, lay, pz]);
+    if (fitted.current !== fitKey) {
+      fitted.current = fitKey;
+      open(lay.width, lay.height);
+    } else refit(lay.width, lay.height);
+  }, [fitKey, lay, open, refit, room]);
+  useZoomKeys(pz, lay.width, lay.height);
 
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
-      const t = e.target as HTMLElement | null;
-      if (t && (t.isContentEditable || ["INPUT", "TEXTAREA", "SELECT"].includes(t.tagName))) return;
-      if (e.ctrlKey || e.metaKey || e.altKey) return;
-      if (e.key === "+" || e.key === "=") pz.zoomAround(pz.zoom * 1.2);
-      else if (e.key === "-" || e.key === "_") pz.zoomAround(pz.zoom / 1.2);
-      else if (e.key === "0") pz.fit(lay.width, lay.height, undefined, "start");
-      else return;
-      e.preventDefault();
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [pz, lay]);
-
-  // Keep the selected node on screen while playing.
+  // Keep the selected step on screen while playing, clear of the details drawer.
   useEffect(() => {
     const el = pz.viewportRef.current;
     const n = selected ? lay.nodes.find((x) => x.id === selected) : null;
     if (!el || !n) return;
-    const x = n.x * pz.zoom;
+    const offset = Math.max(0, (el.scrollWidth - drawer - lay.width * pz.zoom) / 2);
+    const x = offset + n.x * pz.zoom;
     const y = n.y * pz.zoom;
-    if (x < el.scrollLeft + 60 || x > el.scrollLeft + el.clientWidth - 60 || y < el.scrollTop + 40 || y > el.scrollTop + el.clientHeight - 40) {
-      el.scrollTo({ left: Math.max(0, x - el.clientWidth / 2), top: Math.max(0, y - el.clientHeight / 2), behavior: "smooth" });
-    }
-  }, [selected, lay, pz.zoom, pz.viewportRef]);
+    const half = (n.w / 2) * pz.zoom;
+    const wide = el.clientWidth - drawer;
+    const left = x - half < el.scrollLeft + 8 || x + half > el.scrollLeft + wide - 8 ? Math.max(0, x - wide / 2) : el.scrollLeft;
+    const top = y - 90 < el.scrollTop || y + 90 > el.scrollTop + el.clientHeight ? Math.max(0, y - el.clientHeight / 2) : el.scrollTop;
+    if (left !== el.scrollLeft || top !== el.scrollTop) el.scrollTo({ left, top, behavior: prefersReducedMotion() ? "auto" : "smooth" });
+  }, [selected, lay, pz.zoom, pz.viewportRef, drawer, room]);
 
   return (
     <div className="canvas proc-canvas" data-ready="1">
@@ -83,14 +77,14 @@ export function ProcessView({ map, process, selected, path, onSelect, fitKey }: 
         ref={pz.viewportRef}
         className="canvas-viewport"
         {...pz.handlers}
-        onScroll={(e) => setScrollLeft(e.currentTarget.scrollLeft)}
+        onScroll={(e) => setScrollTop(e.currentTarget.scrollTop)}
         onClick={(e) => {
-          if (!(e.target as Element).closest(".proc-node")) onSelect(null);
+          if (!(e.target as Element).closest(".proc-node, .proc-fold")) onSelect(null);
         }}
         role="region"
-        aria-label={`Process: ${process.name}`}
+        aria-label={`Journey: ${process.name}`}
       >
-        <div className="canvas-center">
+        <div className="canvas-center" style={{ paddingRight: drawer }}>
           <div style={{ width: lay.width * pz.zoom, height: lay.height * pz.zoom }}>
             <div className="canvas-content proc-content" style={{ width: lay.width, height: lay.height, transform: `scale(${pz.zoom})` }}>
               <svg className="proc-svg" width={lay.width} height={lay.height}>
@@ -104,8 +98,7 @@ export function ProcessView({ map, process, selected, path, onSelect, fitKey }: 
                 </defs>
                 {lay.lanes.map((l, i) => (
                   <g key={l.id} className={`proc-lane${i % 2 ? " is-odd" : ""}`}>
-                    <rect x={0} y={l.y} width={lay.width} height={l.height} />
-                    <line x1={lay.laneHeader} y1={l.y} x2={lay.laneHeader} y2={l.y + l.height} />
+                    <rect x={l.x} y={0} width={l.width} height={lay.height} />
                   </g>
                 ))}
                 {lay.edges.map((e) => {
@@ -117,77 +110,82 @@ export function ProcessView({ map, process, selected, path, onSelect, fitKey }: 
                     </g>
                   );
                 })}
-                {lay.edges
-                  .filter((e) => e.label && e.labelAt)
-                  .map((e) => (
-                    <g key={`l-${e.id}`} className={`proc-branch${pathEdges.has(e.id) ? " is-path" : ""}`} transform={`translate(${e.labelAt!.x}, ${e.labelAt!.y})`}>
-                      <rect x={-4} y={-12} width={e.label!.length * 6.6 + 12} height={17} rx={8} />
-                      <text x={2} y={1}>
-                        {e.label}
-                      </text>
+                {lay.edges.map(({ id, tag }) =>
+                  tag ? (
+                    <g key={`l-${id}`} className={`proc-branch${pathEdges.has(id) ? " is-path" : ""}`} transform={`translate(${tag.x}, ${tag.y - tag.h / 2})`}>
+                      <rect x={-tag.w / 2} y={0} width={tag.w} height={tag.h} rx={9} />
+                      {tag.lines.map((line, i) => (
+                        <text key={i} y={14 + i * 15} textAnchor="middle">
+                          {line}
+                        </text>
+                      ))}
                     </g>
-                  ))}
+                  ) : null,
+                )}
                 {lay.nodes.map((n) => (
                   <g key={n.id} className={`proc-shape proc-${n.type}${selected === n.id ? " is-selected" : ""}${reached?.has(n.id) ? " is-lit" : ""}${onPath.has(n.id) ? "" : " is-off"}`}>
-                    {shape(n)}
-                    {n.type === "end" ? <circle cx={n.x} cy={n.y} r={n.w / 2 - 6} className="proc-end-inner" /> : null}
+                    <path d={nodePath(n)} />
                   </g>
                 ))}
               </svg>
 
-              {lay.lanes.map((l, i) => (
-                <div
-                  key={l.id}
-                  className={`proc-lane-head${i % 2 ? " is-odd" : ""}${scrollLeft > 0 ? " is-stuck" : ""}`}
-                  style={{ top: l.y, height: l.height, width: lay.laneHeader, transform: `translateX(${scrollLeft / pz.zoom}px)` }}
-                >
-                  <KindIcon name={l.id === "system" ? "system" : l.kind === "external" ? "actor-external" : l.kind === "system" ? "scheduler" : "person"} size={16} />
-                  <span>{l.name}</span>
-                </div>
-              ))}
+              <div className={`proc-heads${scrollTop > 0 ? " is-stuck" : ""}`} style={{ width: lay.width, height: lay.headerHeight, transform: `translateY(${scrollTop / pz.zoom}px)` }}>
+                {lay.lanes.map((l, i) => (
+                  <div key={l.id} className={`proc-lane-head${i % 2 ? " is-odd" : ""}`} style={{ width: l.width }} title={l.name}>
+                    <KindIcon name={l.id === "system" ? "system" : l.kind === "external" ? "actor-external" : l.kind === "system" ? "scheduler" : "person"} size={16} />
+                    <span>{l.name}</span>
+                  </div>
+                ))}
+              </div>
 
               {lay.nodes.map((n) => {
                 const node = byId.get(n.id)!;
                 const impl = node.implementedBy?.length ?? 0;
-                const round = n.type === "start" || n.type === "end";
                 return (
                   <button
                     key={n.id}
                     type="button"
-                    className={`proc-node proc-node-${n.type}${round ? " is-round" : ""}${selected === n.id ? " is-selected" : ""}`}
+                    className={`proc-node proc-node-${n.type}${selected === n.id ? " is-selected" : ""}`}
                     data-node={n.id}
-                    style={round ? { left: n.x - 80, top: n.y - n.h / 2, width: 160, height: n.h + 40 } : { left: n.x - n.w / 2, top: n.y - n.h / 2, width: n.w, height: n.h }}
+                    style={{ left: n.x - n.w / 2, top: n.y - n.h / 2, width: n.w, height: n.h }}
                     onClick={() => onSelect(selected === n.id ? null : n.id)}
                     aria-pressed={selected === n.id}
-                    aria-label={`${TYPE_NAME[n.type]}: ${n.label}${impl ? `, implemented by ${impl} trace${impl === 1 ? "" : "s"}` : ""}`}
-                    title={n.label}
+                    aria-label={`${TYPE_NAME[n.type]}: ${n.label}${impl ? ". Linked to the code" : ""}`}
+                    title={impl ? "Linked to the code: click, then open How it works" : undefined}
                   >
                     <span className="proc-node-label">{n.label}</span>
-                    {impl ? (
-                      <span className="proc-node-impl" aria-hidden="true" title="Has technical steps">
-                        ⚙
-                      </span>
-                    ) : null}
+                    {impl ? <span className="proc-node-impl" aria-hidden="true" /> : null}
                   </button>
                 );
               })}
+
+              {showFailures
+                ? null
+                : lay.folds.map((f) => (
+                    <button
+                      key={f.from}
+                      type="button"
+                      className={`proc-fold${f.open ? " is-open" : ""}`}
+                      style={{ left: f.x, top: f.y }}
+                      aria-expanded={f.open}
+                      onClick={() => {
+                        if (f.open && selected && f.nodes.includes(selected)) onSelect(null);
+                        setOpened((o) => {
+                          const next = new Set(o);
+                          if (f.open) next.delete(f.from);
+                          else next.add(f.from);
+                          return next;
+                        });
+                      }}
+                    >
+                      {f.open ? "Hide failures" : `+${f.count} way${f.count === 1 ? "" : "s"} this can fail`}
+                    </button>
+                  ))}
             </div>
           </div>
         </div>
       </div>
-
-      <div className="zoom-controls" role="group" aria-label="Zoom">
-        <button type="button" className="icon-btn" onClick={() => pz.zoomAround(pz.zoom / 1.2)} aria-label="Zoom out" title="Zoom out (-)">
-          <MinusIcon />
-        </button>
-        <span className="zoom-value">{Math.round(pz.zoom * 100)}%</span>
-        <button type="button" className="icon-btn" onClick={() => pz.zoomAround(pz.zoom * 1.2)} aria-label="Zoom in" title="Zoom in (+)">
-          <PlusIcon />
-        </button>
-        <button type="button" className="icon-btn" onClick={() => pz.fit(lay.width, lay.height, undefined, "start")} aria-label="Fit to screen" title="Fit (0)">
-          <FitIcon />
-        </button>
-      </div>
+      <ZoomControls pz={pz} width={lay.width} height={lay.height} />
     </div>
   );
 }

@@ -30,6 +30,8 @@ Restart Claude Code, then in any project:
 /flow-diag:map                 map the whole project (run again to resume)
 /flow-diag:map billing         map or refresh one area
 /flow-diag:open checkout       open the map at a process or trace
+/flow-diag:refresh             after code changes: re-read only what changed
+/flow-diag:impact              which journeys and rules does my change affect?
 ```
 
 You can also just ask: "show me how the checkout flow works".
@@ -54,19 +56,20 @@ your agent ──MCP──► flow-diag mcp ──writes──► <project>/.flo
                           └──starts/focuses──► viewer (127.0.0.1:4319) ◄── browser
 ```
 
-1. The MCP server gives the agent eleven tools and a `map_project` prompt that walk it through eight phases (context, containers, domains, modules, inventory, traces, processes, check):
+1. The MCP server gives the agent fifteen tools and a `map_project` prompt that walk it through eight phases (context, containers, domains, modules, inventory, traces, processes, check):
    - `get_status` says which phase is incomplete, the coverage per area and what to do next, so every run resumes instead of starting over.
    - `save_architecture` saves actors, containers, domains, modules and edges, merged by id.
    - `save_inventory` records every entry point, one area at a time; `ignore_entries` marks health checks and debug routes.
    - `save_trace` saves one technical trace and the inventory entries it covers; `save_process` saves one business process.
    - `get_map` reads the map or one section; `delete` removes items and refuses while something still uses them; `check_refs` finds stale code references; `open_map` shows the map; `export` returns a Mermaid diagram or writes `.flow-diag/export/ARCHITECTURE.md`.
+   - `refresh_links` moves links whose code moved; `impact` says what a change affects, or what changed since the map; `mark_checked` records code paths that are still right; `explain` answers "what is this?" from the map.
 2. The tools enforce the order: a trace needs the architecture first, a process needs a trace in its area. Every write is validated (ids exist, steps join real boxes, process graphs are well formed, no code names in business labels) and written atomically; an unchanged save leaves the file untouched.
 3. `open_map` starts the viewer if it is not running (it keeps running after the agent session ends), focuses the open tab on the requested trace or box, or opens a new tab if none is connected.
 4. One viewer serves all your projects; switch between them in the top bar.
 
 The map format is documented in [docs/map-format.md](docs/map-format.md). Maps written by 0.x are upgraded automatically. Commit `.flow-diag/map.json` so teammates can explore the architecture without running an agent.
 
-> `1.0.0-rc.1` is the release candidate for 1.0: the three linked views, global search, the inventory tab, export (Mermaid, SVG, PNG, Markdown), the stale-reference badge, map diff, light and dark themes, and readable error screens.
+> `1.0.0-rc.2` is the second release candidate for 1.0: a home page in plain words, diagrams that fit a laptop screen, side panels that fold away, links that repair themselves, and the impact of a code change.
 
 ## CLI
 
@@ -79,6 +82,13 @@ flow-diag diff <old.json> <new.json>                            what changed bet
 flow-diag diff --git [rev] [map.json]                           what changed since a commit (default HEAD)
 flow-diag export [file]                                         write .flow-diag/export/ARCHITECTURE.md
 flow-diag export --format mermaid --view trace --id <id>        print one Mermaid diagram
+flow-diag export --format checklist [--id <journey>]            print a test checklist
+flow-diag impact [files...] [--base <rev> | --commit <rev>]     what a change affects (default: uncommitted changes)
+flow-diag explain <topic, file or endpoint>                     journeys, rules and code behind it
+flow-diag refresh [--yes]                                       repair links whose code moved (preview without --yes)
+flow-diag check [--ci] [--strict]                               is the map valid and up to date?
+flow-diag doctor                                                find common problems and how to fix them
+flow-diag setup [--git-hook] [--yes]                            tell your agent about the map; optional git hook
 ```
 
 | Environment variable | Purpose |
@@ -87,30 +97,63 @@ flow-diag export --format mermaid --view trace --id <id>        print one Mermai
 | `FLOW_DIAG_PROJECT_DIR` | Project root for the MCP server when the client does not start it in the project. |
 | `FLOW_DIAG_HOME` | Where the list of known projects is kept (default `~/.flow-diag`). |
 
+## Keeping the map true
+
+Nothing runs by itself unless you ask for it.
+
+- **After code changes**, run `/flow-diag:refresh`. It moves links whose code moved, then re-reads only the code paths whose code changed.
+- **Before you finish a change**, run `flow-diag impact` or `/flow-diag:impact`. "Affected" means the function behind a step changed. "Possibly affected" means the same file or module changed. Changed files the map does not know are always listed.
+- **In your agent**: `flow-diag setup` shows a short note for CLAUDE.md or AGENTS.md; `--yes` adds it.
+- **In CI**: `npx flow-diag@next check --ci` fails on an invalid map or outdated links.
+
+To comment on every pull request with the journeys it affects:
+
+```yaml
+name: Impact
+on: pull_request
+permissions:
+  contents: read
+  pull-requests: write
+jobs:
+  impact:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: MuraliMantha/flow-diag@main
+```
+
+It runs in your own CI and needs a committed `.flow-diag/map.json`. Pull requests from forks may not comment, so there the result is in the job summary.
+
 ## The viewer
 
-**Architecture** opens at level 1 and is laid out top to bottom: who uses the system, frontends, services, workers, data stores, then third parties.
+**Home** says what the app does in plain words: the journeys to read first (one per business area; those a person starts come first, then those that cover the most entry points), what the app is built from, its business areas, and anything worth a look, such as changes since the last commit. It is built from the saved map only. The first visit offers a four-step tour; `?` brings it back, with the list of keys and words.
+
+**Architecture** opens at "What runs", in rows from top to bottom: people, apps, services, background workers, data, outside services. Lines run between the boxes, never through them.
 
 | Level | Shows |
 | --- | --- |
-| 0 Context | Actors, the system as one box, external systems |
-| 1 Containers | Everything deployed or running, inside the system boundary |
-| 2 Domains | Business domains inside the containers they run in |
-| 3 Modules | The modules of one domain, with the boxes they talk to |
+| Big picture (context) | People, the system as one box, outside services |
+| What runs (containers) | Everything deployed or running |
+| Business areas (domains) | One card per area; click one to see its connections |
+| Code modules (modules) | The modules of one area, with everything they talk to |
 
-Double-click a box with › to open it (it grows into the group that holds its contents); the breadcrumb or `Backspace` goes back up. Lines are merged per pair and kind ("queue · 23"), their width grows with the number of traces, and hovering one lists those traces. Selecting a box fades everything it does not talk to; the panel on the right lists its connections, the processes and traces that touch it, and its entry points. Every screen has its own URL.
+Double-click a box with › to open it; the breadcrumb or `Backspace` goes back up. Lines are merged per pair and kind ("queue · 23") and are thicker when more code paths use them. Selecting a box fades everything it does not talk to; the details panel lists its connections, journeys, code paths and entry points. Every screen has its own URL.
 
-**Processes** draws each business process as a swimlane: one lane per actor plus System, time left to right, the happy path on one straight line and other branches below it. Start and end are circles, decisions are diamonds with labelled branches, failures have a red border; the header shows trigger → outcome and the business rules. Click a step and "How it works" lists the trace steps behind it; one click opens that trace with those steps marked. Play walks the happy path; pick a branch at a decision to play that one instead.
+**Journeys** (business processes) read from top to bottom, with one column per person plus System. Labels are never cut. Ways a journey can fail start folded ("+2 ways this can fail"); open one, or all with **Failures**. Decisions are six-sided boxes with labelled branches. Click a step and "How it works" leads to the code behind it. Play walks the normal path; pick a branch at a decision to play that one instead.
 
-**Traces** draws each technical trace as a sequence diagram: one column per actor, container or module in the order they first appear, third parties outside the system boundary. Arrows are styled by kind (requests solid, async dashed, `likely` steps dotted with a badge), answers come back as dashed return arrows, a "later" break marks where the work continues asynchronously, and `condition` steps sit in an "only when" frame. The side panel shows the selected step's action, code links that open in VS Code, its confidence, the business step it implements, and a small containers map with the trace drawn on it.
+**In code** (technical traces) shows how a journey works in the code: one column per person, running part or module, and one arrow per step. Requests are solid, work handed over for later is dashed, `likely` steps are dotted with a badge, answers come back as dashed return arrows, and `condition` steps sit in an "only when" frame. The details panel shows the action, code links that open in VS Code, the matching step in the journey, and a small picture of where it happens. **Show** next to a code link shows those lines: only lines the map points at, inside the project, never `.env` or key files.
 
-**Inventory** lists every entry point with its area, container, module, traces and status (covered, not traced, ignored, stale code reference), sortable and filterable, with coverage per area on top. Clicking a row opens its trace.
+**Entry points** (inventory) lists every page, endpoint, job and webhook with its area, module, code paths and status (explained, not explained, ignored, outdated link), sortable and filterable, with coverage per area on top.
 
-**Search** (`/`) looks through processes, traces, endpoint paths, task names, modules, file paths and step labels at once; Enter jumps to the result, so typing an endpoint path lands on its trace.
+**Panels**: both side panels fold to a thin rail (`[` and `]`) and can be resized; the choice is remembered per view. Below 1400 pixels the details open over the diagram when you select something. `F` shows only the diagram.
 
-**Export** (on every view): copy the view as Mermaid (renders on GitHub as is), download it as SVG, PNG or a `.mmd` file, or download the whole map as `ARCHITECTURE.md`. In Claude Code, `/flow-diag:export` does the same from the chat.
+**Search** (`/`) looks through journeys, code paths, endpoint paths, task names, modules, file paths and step labels at once; Enter jumps to the result.
 
-**Stale references**: the viewer re-checks every code reference against the files on disk; when a file moved or a line no longer exists, a "⚠ N stale references" badge appears and lists them. (When none of the files exist, as with the bundled example, the map is being read without its code and nothing is flagged.)
+**Export** (on every view): copy the view as Mermaid (renders on GitHub as is), download it as SVG, PNG or a `.mmd` file, a test checklist, or download the whole map as `ARCHITECTURE.md`. In Claude Code, `/flow-diag:export` does the same from the chat.
+
+**Outdated links**: the viewer re-checks every code reference against the files on disk; when a file moved or a line no longer exists, an "N outdated links" badge appears and lists them. **Repair links** shows where each one moved and saves after you confirm. (When none of the files exist, as with the bundled example, the map is being read without its code and nothing is flagged.)
 
 **Compare** (architecture view): compare the map with the last commit or with any map file. New boxes are marked new, changed ones changed, and removed ones stay as grey ghosts; "Details" lists every added, removed and changed item. `flow-diag diff --git` prints the same list for a pull request description.
 
@@ -118,17 +161,20 @@ Double-click a box with › to open it (it grows into the group that holds its c
 
 **Theme**: the button at the top right switches between the system setting, light and dark. Text meets WCAG AA contrast in both themes, and every view works from the keyboard.
 
-The views link up: an architecture box or line lists the processes and traces that use it, a process step opens its trace, `P` on a trace step opens its business step, and `A` draws the trace on the architecture map with numbered steps.
+The views link up: a box or line lists the journeys and code paths that use it, a journey step opens its code, `P` on a code step opens the journey step, and `A` draws the code path on the architecture picture with numbered steps.
 
 | Key | Action |
 | --- | --- |
-| `+` `-` `0` | Zoom in, zoom out, fit |
-| `Esc` | Clear the selection |
+| `?` | Help: keys, words, tour |
+| `[` `]` | Show or hide the list, the details |
+| `F` | Only the diagram, and back |
+| `+` `-` `0` | Zoom in, zoom out, whole picture |
+| `Esc` | Close the details, clear the selection |
 | `/` | Search the whole map |
 | `Backspace` | Up one level (architecture) |
-| `←` `→` `Space` | Previous / next step, play / pause (traces and processes) |
-| `A` | Show the trace on the architecture map (traces) |
-| `P` | Open the business process of this step (traces) |
+| `←` `→` `Space` | Previous / next step, play / pause (journeys and code) |
+| `A` | Show the code path on the architecture picture (in code) |
+| `P` | Open the journey this step belongs to (in code) |
 
 Drag to pan, `Ctrl` + scroll to zoom.
 
@@ -139,6 +185,7 @@ npm install
 npm run dev:server    # API on 127.0.0.1:4319 (tsx watch)
 npm run dev:ui        # UI with hot reload on http://localhost:5319
 npm run check         # typecheck, tests, build
+npm run test:browser  # browser tests on a large made-up map (after npm run build; uses your installed Chrome)
 npm run build:plugin  # rebuild and copy the runtime into plugin/flow-diag
 ```
 

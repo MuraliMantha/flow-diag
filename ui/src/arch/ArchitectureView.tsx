@@ -1,17 +1,16 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type MouseEvent } from "react";
 import type { ArchEdge, ArchGraph, ArchNode, Crumb } from "../../../src/shared/arch";
-import type { ArchLayout, Route } from "../../../src/shared/arch-layout";
+import { columnsFor, layoutArchitecture, type Route } from "../../../src/shared/band-layout";
 import type { FlowMap } from "../../../src/shared/schema";
-import { FitIcon, MinusIcon, PlusIcon } from "../components/Icons";
+import { useDrawerWidth } from "../components/Workspace";
+import { ZoomControls } from "../components/ZoomControls";
 import { prefersReducedMotion } from "../util";
-import { layout as runLayout } from "./elk";
 import { iconKey, KindIcon } from "./KindIcon";
-import { usePanZoom } from "./usePanZoom";
+import { usePanZoom, useZoomKeys } from "./usePanZoom";
 
 interface Props {
   map: FlowMap;
   graph: ArchGraph;
-  crumbs: Crumb[];
   selected: string | null;
   selectedEdge: string | null;
   onSelect: (id: string | null) => void;
@@ -27,13 +26,6 @@ interface Props {
   marks?: ReadonlyMap<string, "added" | "removed" | "changed"> | null;
 }
 
-/** Box names are 13px; never open a level with them below 12px on screen. */
-const READABLE_ZOOM = 12 / 13;
-/** Room above the map for the breadcrumb, and below it for the legend, so neither covers a box. */
-const TOP_SPACE = 52;
-const LEGEND_SPACE = 132;
-const EXTRA = TOP_SPACE + LEGEND_SPACE;
-
 export type EdgeFamily = "sync" | "async" | "data" | "call" | "notify";
 export function edgeFamily(kind: string): EdgeFamily {
   if (kind === "http" || kind === "ws") return "sync";
@@ -44,22 +36,22 @@ export function edgeFamily(kind: string): EdgeFamily {
 }
 
 const FAMILY_LABEL: Record<EdgeFamily, string> = {
-  sync: "Request (http, ws)",
-  async: "Async (queue, event, webhook)",
-  data: "Data (db, cache, storage)",
-  call: "In-process call",
+  sync: "Asks and waits (request)",
+  async: "Hands over for later (job, event)",
+  data: "Reads or saves data",
+  call: "Works inside the same program",
   notify: "Message to a person",
 };
 
 export const BOX_LEGEND: Array<{ key: string; label: string; tone: string }> = [
-  { key: "person", label: "Actor", tone: "actor" },
-  { key: "frontend", label: "Frontend", tone: "frontend" },
+  { key: "person", label: "Person or caller", tone: "actor" },
+  { key: "frontend", label: "App", tone: "frontend" },
   { key: "service", label: "Service", tone: "service" },
-  { key: "worker", label: "Worker / scheduler", tone: "worker" },
+  { key: "worker", label: "Background worker", tone: "worker" },
   { key: "database", label: "Data store", tone: "data" },
-  { key: "external", label: "External system", tone: "external" },
-  { key: "domain", label: "Domain", tone: "domain" },
-  { key: "module", label: "Module", tone: "module" },
+  { key: "external", label: "Outside service", tone: "external" },
+  { key: "domain", label: "Business area", tone: "domain" },
+  { key: "module", label: "Code module", tone: "module" },
 ];
 
 /** Colour family for a box. */
@@ -158,48 +150,60 @@ function playMove(content: HTMLElement, before: Map<string, DOMRect>): void {
 /** 1.25px for one trace, growing on a log scale, never above 5px. */
 const strokeFor = (e: ArchEdge) => Math.min(5, 1.25 + Math.log2(1 + e.traces.length) * 0.6);
 
-export function ArchitectureView({ map, graph, crumbs, selected, selectedEdge, onSelect, onSelectEdge, onNavigate, fitKey, traceHighlight, onClearTrace, onOpenTrace, marks }: Props) {
-  const [result, setResult] = useState<{ graph: ArchGraph; layout: ArchLayout } | null>(null);
-  const [error, setError] = useState<string | null>(null);
-  const [hover, setHover] = useState<{ id: string; x: number; y: number } | null>(null);
-  const [legendOpen, setLegendOpen] = useState(true);
+export function ArchitectureView({ map, graph, selected, selectedEdge, onSelect, onSelectEdge, onNavigate, fitKey, traceHighlight, onClearTrace, onOpenTrace, marks }: Props) {
   const pz = usePanZoom();
+  const { open, refit, room } = pz;
+  const drawer = useDrawerWidth();
+  const cols = room ? columnsFor(room) : 0;
+  // What is on screen. It follows `graph` and `cols` one step behind, so the old positions can be read first.
+  const [shown, setShown] = useState<{ graph: ArchGraph; cols: number } | null>(null);
+  const [hover, setHover] = useState<{ id: string; x: number; y: number } | null>(null);
+  const [legendOpen, setLegendOpen] = useState(false);
   const canvasRef = useRef<HTMLDivElement>(null);
   const contentRef = useRef<HTMLDivElement>(null);
   const fitted = useRef<string | null>(null);
   /** Where each box was on screen just before a new layout replaced it. */
   const moveFrom = useRef<Map<string, DOMRect> | null>(null);
 
-  useEffect(() => {
-    let live = true;
-    runLayout(graph)
-      .then((layout) => {
-        if (!live) return;
-        const content = contentRef.current;
-        if (content && !prefersReducedMotion()) {
-          const at = new Map<string, DOMRect>();
-          for (const el of content.querySelectorAll<HTMLElement>("[data-box]")) at.set(el.dataset.box!, el.getBoundingClientRect());
-          moveFrom.current = at.size ? at : null;
-        }
-        setResult({ graph, layout });
-        setError(null);
-      })
-      .catch((err: unknown) => live && setError((err as Error).message ?? String(err)));
-    return () => {
-      live = false;
-    };
-  }, [graph]);
+  useLayoutEffect(() => {
+    if (!cols) return;
+    const content = contentRef.current;
+    if (content && !prefersReducedMotion()) {
+      const at = new Map<string, DOMRect>();
+      for (const el of content.querySelectorAll<HTMLElement>("[data-box]")) at.set(el.dataset.box!, el.getBoundingClientRect());
+      moveFrom.current = at.size ? at : null;
+    }
+    setShown({ graph, cols });
+  }, [graph, cols]);
 
-  const lay = result?.layout ?? null;
+  // Business areas: lines only for the selected card, or the picture is nothing but lines.
+  const areas = shown?.graph.level === 2 && !shown.graph.focus;
+  const lay = useMemo(
+    () => (shown ? layoutArchitecture(shown.graph, shown.cols, areas ? (e) => (selectedEdge ? e.id === selectedEdge : !!selected && (e.from === selected || e.to === selected)) : undefined) : null),
+    [shown, areas, areas ? selected : null, areas ? selectedEdge : null],
+  );
+  const result = shown;
 
   useLayoutEffect(() => {
-    if (!lay || fitted.current === fitKey || result?.graph !== graph) return;
-    fitted.current = fitKey;
-    pz.fit(lay.width, lay.height + EXTRA, READABLE_ZOOM);
-  }, [lay, fitKey, graph, result, pz]);
+    if (!lay || shown?.graph !== graph) return;
+    if (fitted.current !== fitKey) {
+      fitted.current = fitKey;
+      open(lay.width, lay.height);
+    } else refit(lay.width, lay.height);
+  }, [lay, fitKey, graph, shown, open, refit, room]);
+  useZoomKeys(pz, lay?.width ?? 0, lay?.height ?? 0);
 
-  // Hide the new picture until the fit (zoom, then scroll on the next frame) has
-  // landed, then play the move from where the boxes were.
+  // A selection made elsewhere (search, list) may be below the fold.
+  useEffect(() => {
+    const el = pz.viewportRef.current;
+    const b = selected && shown?.graph === graph ? lay?.boxes.find((x) => x.id === selected && !x.node.group) : null;
+    if (!el || !b) return;
+    const top = b.y * pz.zoom;
+    if (top < el.scrollTop || top + b.h * pz.zoom > el.scrollTop + el.clientHeight - 60) el.scrollTo({ top: Math.max(0, top - el.clientHeight / 3), behavior: prefersReducedMotion() ? "auto" : "smooth" });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [selected, shown, graph]);
+
+  // Hide the new picture until the zoom has landed, then play the move from where the boxes were.
   useLayoutEffect(() => {
     const before = moveFrom.current;
     const content = contentRef.current;
@@ -216,22 +220,7 @@ export function ArchitectureView({ map, graph, crumbs, selected, selectedEdge, o
       cancelAnimationFrame(raf);
       content.classList.remove("is-moving");
     };
-  }, [result]);
-
-  useEffect(() => {
-    const onKey = (e: globalThis.KeyboardEvent) => {
-      const t = e.target as HTMLElement | null;
-      if (t && (t.isContentEditable || ["INPUT", "TEXTAREA", "SELECT"].includes(t.tagName))) return;
-      if (e.ctrlKey || e.metaKey || e.altKey) return;
-      if (e.key === "+" || e.key === "=") pz.zoomAround(pz.zoom * 1.2);
-      else if (e.key === "-" || e.key === "_") pz.zoomAround(pz.zoom / 1.2);
-      else if (e.key === "0" && lay) pz.fit(lay.width, lay.height + EXTRA);
-      else return;
-      e.preventDefault();
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [pz, lay]);
+  }, [shown]);
 
   const edges = result?.graph.edges ?? [];
   const nodesById = useMemo(() => new Map((result?.graph.nodes ?? []).map((n) => [n.id, n])), [result]);
@@ -297,34 +286,21 @@ export function ArchitectureView({ map, graph, crumbs, selected, selectedEdge, o
     }
   };
 
-  const hint = (n: ArchNode) =>
-    n.drill ? (n.drill.level === 1 ? "Double-click to see the containers" : n.drill.level === 2 ? "Double-click to see its domains" : "Double-click to see its modules") : undefined;
+  const hint = (n: ArchNode) => (n.drill ? `Double-click to see ${n.drill.level === 1 ? "what runs" : n.drill.level === 2 ? "its business areas" : "its code modules"}` : undefined);
+  const openLevel = (n: ArchNode) => n.drill && onNavigate(n.drill.level, n.drill.focus);
 
   return (
     <div className="canvas arch-canvas" ref={canvasRef} data-ready={result?.graph === graph ? "1" : "0"} aria-busy={result?.graph !== graph}>
-      <nav className="crumbs" aria-label="Level">
-        <ol>
-          {crumbs.map((c, i) => (
-            <li key={`${c.level}:${c.focus ?? ""}`}>
-              {i < crumbs.length - 1 ? (
-                <button type="button" className="crumb" onClick={() => onNavigate(c.level, c.focus)}>
-                  {c.label}
-                </button>
-              ) : (
-                <span className="crumb is-current" aria-current="page">
-                  {c.label}
-                </span>
-              )}
-            </li>
-          ))}
-        </ol>
-      </nav>
-
       <div ref={pz.viewportRef} className="canvas-viewport" {...pz.handlers} onClick={onBackground} role="region" aria-label="Architecture map">
         {lay ? (
-          <div className="canvas-center">
-            <div style={{ width: lay.width * pz.zoom, height: (lay.height + EXTRA) * pz.zoom, paddingTop: TOP_SPACE * pz.zoom }}>
+          <div className="canvas-center" style={{ paddingRight: drawer }}>
+            <div style={{ width: lay.width * pz.zoom, height: lay.height * pz.zoom + 56 }}>
               <div ref={contentRef} className="canvas-content arch-content" style={{ width: lay.width, height: lay.height, transform: `scale(${pz.zoom})` }}>
+                {lay.bands.map((b) => (
+                  <div key={b.label} className="arch-band" style={{ top: b.y, minHeight: b.h }}>
+                    {b.label}
+                  </div>
+                ))}
                 {lay.boxes
                   .filter((b) => b.node.group)
                   .map((b) => (
@@ -338,7 +314,7 @@ export function ArchitectureView({ map, graph, crumbs, selected, selectedEdge, o
                         type="button"
                         className="arch-group-head"
                         onClick={() => onSelect(selected === b.id ? null : b.id)}
-                        onDoubleClick={() => b.node.drill && onNavigate(b.node.drill.level, b.node.drill.focus)}
+                        onDoubleClick={() => openLevel(b.node)}
                         title={hint(b.node)}
                       >
                         <KindIcon name={iconKey(b.node.type, b.node.kind)} size={14} />
@@ -404,7 +380,7 @@ export function ArchitectureView({ map, graph, crumbs, selected, selectedEdge, o
                           onSelectEdge(null);
                           onSelect(isSel ? null : n.id);
                         }}
-                        onDoubleClick={() => n.drill && onNavigate(n.drill.level, n.drill.focus)}
+                        onDoubleClick={() => openLevel(n)}
                         onKeyDown={nodeKey(n)}
                         aria-pressed={isSel}
                         aria-label={`${n.name}${n.sub ? `, ${n.sub}` : ""}${marks?.get(n.id) ? `, ${marks.get(n.id) === "added" ? "new" : marks.get(n.id)}` : ""}, ${n.type === "container" ? n.kind : n.type}, ${degree.get(n.id) ?? 0} connections${n.drill ? ". Press Enter again to open." : ""}`}
@@ -418,7 +394,7 @@ export function ArchitectureView({ map, graph, crumbs, selected, selectedEdge, o
                           {n.sub ? (
                             <>
                               {" "}
-                              <span className="arch-node-sub">{n.sub}</span>
+                              <span className="arch-node-sub" title={n.sub}>{n.sub}</span>
                             </>
                           ) : null}
                         </span>
@@ -431,9 +407,7 @@ export function ArchitectureView({ map, graph, crumbs, selected, selectedEdge, o
             </div>
           </div>
         ) : (
-          <div className="loading" aria-busy="true">
-            {error ? `Could not lay out this level: ${error}` : "Laying out…"}
-          </div>
+          <div className="loading" aria-busy="true" />
         )}
       </div>
 
@@ -450,7 +424,7 @@ export function ArchitectureView({ map, graph, crumbs, selected, selectedEdge, o
             {nodesById.get(hoverEdge.from)?.name} → {nodesById.get(hoverEdge.to)?.name}
           </strong>
           <span className="muted small">
-            {hoverEdge.kind} · {hoverEdge.traces.length} trace{hoverEdge.traces.length === 1 ? "" : "s"}
+            {hoverEdge.kind} · {hoverEdge.traces.length} code path{hoverEdge.traces.length === 1 ? "" : "s"}
             {hoverEdge.declared && hoverEdge.traces.length === 0 ? " (declared)" : ""}
           </span>
           {hoverEdge.traces.length > 0 ? (
@@ -464,9 +438,11 @@ export function ArchitectureView({ map, graph, crumbs, selected, selectedEdge, o
         </div>
       ) : null}
 
+      {areas && !selected && !selectedEdge ? <p className="arch-tip">Click a business area to see what it uses. Double-click to open it.</p> : null}
+
       {traceHighlight ? (
         <div className="arch-trace-banner" role="status">
-          <span className="muted small">Trace</span>
+          <span className="muted small">Showing</span>
           {onOpenTrace ? (
             <button type="button" className="link-btn" onClick={() => onOpenTrace(traceHighlight.id)} title="Back to the sequence">
               {traceHighlight.name}
@@ -485,7 +461,7 @@ export function ArchitectureView({ map, graph, crumbs, selected, selectedEdge, o
 
       {!legendOpen ? (
         <button type="button" className="btn arch-legend-show" onClick={() => setLegendOpen(true)}>
-          Legend
+          What do the colours mean?
         </button>
       ) : null}
       <div className="arch-legend" aria-label="Legend" hidden={!legendOpen}>
@@ -512,23 +488,33 @@ export function ArchitectureView({ map, graph, crumbs, selected, selectedEdge, o
             ))}
           </ul>
         ) : null}
-        <p className="arch-legend-note">Line width = number of traces. Double-click a box with › to open it.</p>
+        <p className="arch-legend-note">A thicker line is used by more code paths. Double-click a box with › to open it.</p>
       </div>
 
-      <div className="zoom-controls" role="group" aria-label="Zoom">
-        <button type="button" className="icon-btn" onClick={() => pz.zoomAround(pz.zoom / 1.2)} aria-label="Zoom out" title="Zoom out (-)">
-          <MinusIcon />
-        </button>
-        <span className="zoom-value" aria-live="polite">
-          {Math.round(pz.zoom * 100)}%
-        </span>
-        <button type="button" className="icon-btn" onClick={() => pz.zoomAround(pz.zoom * 1.2)} aria-label="Zoom in" title="Zoom in (+)">
-          <PlusIcon />
-        </button>
-        <button type="button" className="icon-btn" onClick={() => lay && pz.fit(lay.width, lay.height + EXTRA)} aria-label="Fit to screen" title="Fit to screen (0)">
-          <FitIcon />
-        </button>
-      </div>
+      {lay ? <ZoomControls pz={pz} width={lay.width} height={lay.height} /> : null}
     </div>
+  );
+}
+
+/** Where you are, each step a way back up. */
+export function Crumbs({ crumbs, onNavigate }: { crumbs: Crumb[]; onNavigate: Props["onNavigate"] }) {
+  return (
+    <nav className="crumbs" aria-label="Level">
+      <ol>
+        {crumbs.map((c, i) => (
+          <li key={`${c.level}:${c.focus ?? ""}`}>
+            {i < crumbs.length - 1 ? (
+              <button type="button" className="crumb" onClick={() => onNavigate(c.level, c.focus)}>
+                {c.label}
+              </button>
+            ) : (
+              <h1 className="crumb is-current" aria-current="page">
+                {c.label}
+              </h1>
+            )}
+          </li>
+        ))}
+      </ol>
+    </nav>
   );
 }

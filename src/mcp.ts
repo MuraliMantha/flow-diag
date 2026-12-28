@@ -14,7 +14,11 @@ import {
   type Change,
 } from "./ops.js";
 import { mermaidFor, writeMarkdownExport } from "./export.js";
-import { checkRefs } from "./refs.js";
+import { changesFor, changesSinceMap, markChecked, settle, stampSave } from "./changes.js";
+import { checkRefs, planRepair } from "./refs.js";
+import { mapChecklist } from "./shared/checklist.js";
+import { explain, explainText } from "./shared/explain.js";
+import { impactHeadline, impactText } from "./shared/impact.js";
 import {
   actorSchema,
   containerSchema,
@@ -102,7 +106,7 @@ export async function runMcpServer(): Promise<void> {
   async function write(
     projectDir: string | undefined,
     edit: (map: FlowMap) => Change,
-    opts: { allowNew?: boolean; project?: { name: string; description?: string; repoUrl?: string } } = {},
+    opts: { allowNew?: boolean; mark?: string[]; project?: { name: string; description?: string; repoUrl?: string } } = {},
   ): Promise<ToolResult> {
     const root = await resolveProjectRoot(projectDir);
     const current = await readMap(root);
@@ -115,7 +119,8 @@ export async function runMcpServer(): Promise<void> {
     let base = current.status === "ok" ? current.map : emptyMap(root);
     if (opts.project) base = { ...base, project: { ...base.project, ...opts.project } };
     const change = edit(base);
-    const result = await writeMap(root, change.map, generator());
+    const stamped = await stampSave(root, current.status === "ok" ? current.map : null, change.map, opts.mark);
+    const result = await writeMap(root, stamped, generator());
     if (!result.ok) return text(`Not saved. Fix these and try again:\n${list(result.errors)}`, true);
     await registerProject(root, result.map.project.name);
 
@@ -129,6 +134,15 @@ export async function runMcpServer(): Promise<void> {
     lines.push(describeMap(result.map));
     lines.push(`Next: ${s.next}`);
     return text(lines.join("\n"));
+  }
+
+  /** The project and its map, or a readable error. */
+  async function loaded(projectDir: string | undefined): Promise<{ root: string; map: FlowMap }> {
+    const root = await resolveProjectRoot(projectDir);
+    const current = await readMap(root);
+    if (current.status === "missing") throw new Error("There is no map yet. Start with get_status.");
+    if (current.status === "invalid") throw new Error(`The map at ${current.file} is invalid:\n${list(current.errors)}`);
+    return { root, map: current.map };
   }
 
   // --- read ----------------------------------------------------------------
@@ -179,6 +193,11 @@ export async function runMcpServer(): Promise<void> {
         if (refs.noSource) out.push(`
 None of the ${refs.checked} code references exist under this project directory; check project_dir.`);
         else if (refs.stale.length) out.push(`\nStale code references (${refs.stale.length} of ${refs.checked}); run check_refs for the full list.`);
+        const changes = await changesSinceMap(root, map).catch(() => null);
+        if (changes?.tracked) {
+          const review = changes.impact.traces.filter((t) => t.reach === "lines");
+          if (review.length) out.push(`\nCode changed since the map was checked. ${impactHeadline(changes.impact)}\nTraces to re-read (${review.length}); then save_trace, or mark_checked if they are still right:\n${list(review.map((t) => `${t.id}: steps ${t.steps.filter((x) => x.reach === "lines").map((x) => x.n).join(", ")}`), 60)}`);
+        }
         if (s.warnings.length) out.push(`\nWarnings:\n${list(s.warnings, 20)}`);
         return text(out.join("\n"));
       }),
@@ -277,7 +296,7 @@ None of the ${refs.checked} code references exist under this project directory; 
       },
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     },
-    ({ project_dir, trace }) => guarded(() => write(project_dir, (map) => saveTrace(map, trace))),
+    ({ project_dir, trace }) => guarded(() => write(project_dir, (map) => saveTrace(map, trace), { mark: [trace.id] })),
   );
 
   server.registerTool(
@@ -348,7 +367,94 @@ None of the ${refs.checked} code references exist under this project directory; 
         const shown = report.stale
           .slice(0, limit ?? 100)
           .map((s) => `${s.where}: ${s.ref}: ${s.problem}${s.suggestion ? ` (try ${s.suggestion})` : ""}`);
-        return text(`${report.stale.length} of ${report.checked} code references are stale:\n${list(shown, 500)}\n\nFix them with save_trace / save_architecture / save_inventory.`);
+        return text(`${report.stale.length} of ${report.checked} code references are stale:\n${list(shown, 500)}\n\nCall refresh_links to move the ones with a certain new place. Fix the rest with save_trace / save_architecture / save_inventory.`);
+      }),
+  );
+
+  server.registerTool(
+    "impact",
+    {
+      title: "What does this change affect?",
+      description:
+        "From changed files to the business journeys, steps and rules they affect, most direct first. Default: uncommitted changes. Or since a revision (base), in one commit, for named files, or since the map was last checked (since_map). Changed files the map does not know are listed as unknown: check those yourself, never report them as 'no impact'. Call it before finishing a code change.",
+      inputSchema: {
+        project_dir: projectDirArg,
+        files: z.array(z.string().min(1).max(300)).max(500).optional().describe("Paths relative to the project root."),
+        base: z.string().max(200).optional().describe("Compare with where this branch left this revision, e.g. 'origin/main'."),
+        commit: z.string().max(200).optional().describe("Only the changes in this commit."),
+        since_map: z.boolean().optional(),
+      },
+      annotations: { readOnlyHint: true, openWorldHint: false },
+    },
+    ({ project_dir, files, base, commit, since_map }) =>
+      guarded(async () => {
+        const { root, map } = await loaded(project_dir);
+        const c = since_map ? await changesSinceMap(root, map) : await changesFor(root, map, { files, base, commit });
+        return text(c.tracked ? impactText(c.impact) : c.why!);
+      }),
+  );
+
+  server.registerTool(
+    "explain",
+    {
+      title: "Explain a topic, file or endpoint",
+      description:
+        "Look up a topic ('refunds'), a file ('apps/billing/views.py') or an entry point ('POST /api/checkout') in the map. Returns what happens in plain words, the business rules, how it can fail, and where the code is. Call it before reading code you do not know. Says 'unknown' when the map has nothing.",
+      inputSchema: { project_dir: projectDirArg, query: z.string().trim().min(1).max(300) },
+      annotations: { readOnlyHint: true, openWorldHint: false },
+    },
+    ({ project_dir, query }) =>
+      guarded(async () => {
+        const { map } = await loaded(project_dir);
+        return text(explainText(map, explain(map, query)));
+      }),
+  );
+
+  server.registerTool(
+    "refresh_links",
+    {
+      title: "Repair outdated code links",
+      description:
+        "Move outdated code links to where the code is now, only when the new place is certain (git shows the line moved, or the name is defined exactly once in the file). Lists the rest for review. dry_run: true shows the moves without saving.",
+      inputSchema: { project_dir: projectDirArg, dry_run: z.boolean().optional() },
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+    },
+    ({ project_dir, dry_run }) =>
+      guarded(async () => {
+        const { root, map } = await loaded(project_dir);
+        const plan = await planRepair(root, map);
+        const out = [`${dry_run ? "Can move" : "Moved"} ${plan.moves.length} link${plan.moves.length === 1 ? "" : "s"}; ${plan.review.length} need a look.`];
+        if (plan.moves.length) out.push(list(plan.moves.map((m) => `${m.where}: ${m.from} -> ${m.to} (${m.why})`), 60));
+        if (plan.review.length) out.push(`Need a look:\n${list(plan.review.map((s) => `${s.where}: ${s.ref}: ${s.problem}`), 60)}`);
+        if (!dry_run && plan.moves.length) {
+          const result = await writeMap(root, await stampSave(root, map, plan.map), generator());
+          if (!result.ok) return text(`Not saved:\n${list(result.errors)}`, true);
+        }
+        return text(out.join("\n\n"));
+      }),
+  );
+
+  server.registerTool(
+    "mark_checked",
+    {
+      title: "Mark code paths as checked",
+      description:
+        "Say that you re-read the code of these traces and they are still right, so they stop being listed for review. Only for traces whose code you actually read. save_trace does this by itself. Call it without traces at the end of a refresh: when nothing is left to review and the code is committed, the map counts as current from here on.",
+      inputSchema: { project_dir: projectDirArg, traces: z.array(z.string()).max(500).optional() },
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+    },
+    ({ project_dir, traces }) =>
+      guarded(async () => {
+        const { root, map } = await loaded(project_dir);
+        const ids = traces ?? [];
+        const missing = ids.filter((id) => !map.traces.some((t) => t.id === id));
+        if (missing.length) return text(`Unknown trace: ${missing.join(", ")}`, true);
+        const marked = await markChecked(root, map, ids);
+        if (!marked.checked) return text("This project is not in git, so there is nothing to mark.");
+        const done = await settle(root, marked);
+        const result = await writeMap(root, done.map, generator());
+        if (!result.ok) return text(`Not saved:\n${list(result.errors)}`, true);
+        return text(done.left.length ? `${done.left.length} still to review: ${done.left.slice(0, 40).join(", ")}` : done.settled ? "The map is up to date with the current commit." : "Nothing left to review. Once the code is committed, call mark_checked again to count from that commit.");
       }),
   );
 
@@ -357,10 +463,10 @@ None of the ${refs.checked} code references exist under this project directory; 
     {
       title: "Export diagrams",
       description:
-        "Export the map for documents and pull requests. format 'mermaid' returns one diagram that renders on GitHub: view 'architecture' (level 0 context, 1 containers, 2 domains), 'trace' or 'process' with its id. format 'markdown' writes .flow-diag/export/ARCHITECTURE.md: an overview, the context and containers diagrams, then one section per domain with its modules, entry points, processes and traces.",
+        "Export the map for documents and pull requests. format 'mermaid' returns one diagram that renders on GitHub: view 'architecture' (level 0 context, 1 containers, 2 domains), 'trace' or 'process' with its id. format 'markdown' writes .flow-diag/export/ARCHITECTURE.md: an overview, the context and containers diagrams, then one section per domain with its modules, entry points, processes and traces. format 'checklist' returns a test checklist: one item for every way through a process (id), failures included, plus its rules.",
       inputSchema: {
         project_dir: projectDirArg,
-        format: z.enum(["mermaid", "markdown"]),
+        format: z.enum(["mermaid", "markdown", "checklist"]),
         view: z.enum(["architecture", "trace", "process"]).optional().describe("For mermaid. Default architecture."),
         id: z.string().optional().describe("Trace or process id (or a container id for architecture level 2)."),
         level: z.number().int().min(0).max(2).optional().describe("Architecture level for mermaid. Default 1."),
@@ -373,6 +479,10 @@ None of the ${refs.checked} code references exist under this project directory; 
         const current = await readMap(root);
         if (current.status !== "ok") return text(current.status === "missing" ? "There is no map yet." : `The map is invalid:
 ${list(current.errors)}`, true);
+        if (format === "checklist") {
+          const md = mapChecklist(current.map, id);
+          return text(md.length > 60_000 ? `${md.slice(0, 60_000)}\n\n(Cut here. Give a process id for one checklist.)` : md);
+        }
         if (format === "markdown") {
           const out = await writeMarkdownExport(root, current.map);
           return text(`Wrote ${out.file} (${Math.round(out.bytes / 1024)} KB). Its diagrams are Mermaid and render on GitHub; regenerate it after the map changes.`);
@@ -408,8 +518,9 @@ ${mermaidFor(current.map, view ?? "architecture", id, level)}
         const current = await readMap(root);
         if (current.status === "missing") return text("There is no map yet. Start with save_architecture.", true);
         const at = { ...(view ? { view } : {}), ...(id ? { id } : {}), ...(level !== undefined ? { level } : {}) };
-        const port = resolvePort();
+        let port = resolvePort();
         const viewer = await ensureViewer(port);
+        port = viewer.port;
         const focus = await sendFocus(port, { projectDir: root, ...at });
         const full = buildViewerLink(port, focus.projectId, at);
         const shouldOpen = open_browser !== false && focus.viewers === 0;

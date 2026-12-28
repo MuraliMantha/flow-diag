@@ -1,5 +1,7 @@
 import { promises as fs } from "node:fs";
 import path from "node:path";
+import { blockAt, movesSinceMap } from "./changes.js";
+import { movedLine, type FileChange } from "./git.js";
 import type { FlowMap } from "./shared/schema.js";
 
 /**
@@ -52,18 +54,22 @@ interface Target {
   where: string;
   ref: string;
   symbols: string[];
+  /** The words around the reference. */
+  text?: string;
+  /** Put another reference in this place. */
+  set: (ref: string) => void;
 }
 
 function targets(map: FlowMap): Target[] {
   const out: Target[] = [];
-  map.containers.forEach((c) => c.paths?.forEach((p) => out.push({ where: `container ${c.id}`, ref: p, symbols: [] })));
+  map.containers.forEach((c) => c.paths?.forEach((p, i) => out.push({ where: `container ${c.id}`, ref: p, symbols: [], set: (r) => (c.paths![i] = r) })));
   map.modules.forEach((m) => {
-    m.paths?.forEach((p) => out.push({ where: `module ${m.id}`, ref: p, symbols: [] }));
-    m.components?.forEach((c) => c.code && out.push({ where: `module ${m.id} component ${c.name}`, ref: c.code, symbols: symbolsIn(c.name) }));
+    m.paths?.forEach((p, i) => out.push({ where: `module ${m.id}`, ref: p, symbols: [], set: (r) => (m.paths![i] = r) }));
+    m.components?.forEach((c) => c.code && out.push({ where: `module ${m.id} component ${c.name}`, ref: c.code, symbols: symbolsIn(c.name), text: c.name, set: (r) => (c.code = r) }));
   });
-  map.inventory.forEach((e) => e.code && out.push({ where: `inventory ${e.kind} ${e.name}`, ref: e.code, symbols: [] }));
+  map.inventory.forEach((e) => e.code && out.push({ where: `inventory ${e.kind} ${e.name}`, ref: e.code, symbols: [], set: (r) => (e.code = r) }));
   map.traces.forEach((t) =>
-    t.steps.forEach((s, i) => s.code?.forEach((c) => out.push({ where: `trace ${t.id} step ${i + 1}`, ref: c, symbols: symbolsIn(s.action) }))),
+    t.steps.forEach((s, i) => s.code?.forEach((c, k) => out.push({ where: `trace ${t.id} step ${i + 1}`, ref: c, symbols: symbolsIn(s.action), text: s.action, set: (r) => (s.code![k] = r) }))),
   );
   return out;
 }
@@ -131,4 +137,121 @@ function suggest(lines: string[], symbols: string[], file: string): { suggestion
     if (any !== -1) return { suggestion: `${file}:${any + 1}` };
   }
   return {};
+}
+
+// --- repair --------------------------------------------------------------------
+
+export interface LinkMove {
+  where: string;
+  from: string;
+  to: string;
+  /** Why this is the right place, in plain words. */
+  why: string;
+}
+export interface RepairPlan {
+  moves: LinkMove[];
+  /** Outdated links that a person or an agent has to look at. */
+  review: StaleRef[];
+  /** The map with the moves applied. */
+  map: FlowMap;
+}
+
+const escape = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
+/** Every line that defines this name. */
+function definitions(lines: string[], name: string): number[] {
+  const n = escape(name);
+  const re = new RegExp(`^\\s*(?:export\\s+|default\\s+|public\\s+|private\\s+|protected\\s+|static\\s+|async\\s+|abstract\\s+)*(?:def|class|function\\*?|interface|type|enum|const|let|var|func|fn|struct|trait)\\s+${n}\\b`);
+  // A method in a braces language: "create(order) {", never a call that ends a statement.
+  const method = new RegExp(`^\\s+(?:public\\s+|private\\s+|protected\\s+|static\\s+|async\\s+)*${n}\\s*\\([^;]*\\)\\s*(?::[^;{]+)?\\{\\s*$`);
+  const out: number[] = [];
+  lines.forEach((l, i) => (re.test(l) || (method.test(l) && !/^\s*(?:if|for|while|switch|catch|return)\b/.test(l))) && out.push(i + 1));
+  return out;
+}
+
+/**
+ * The one place an outdated link can mean, or null. Only names written as code
+ * in the step count, and only when the file defines them exactly once.
+ */
+function onlyPlace(lines: string[], text: string): { line: number; name: string } | null {
+  // "Orders.create": the method, inside the only class of that name.
+  const pairs = [...text.matchAll(/\b([A-Z][A-Za-z0-9_]*)\.([A-Za-z_][A-Za-z0-9_]*)/g)];
+  const found = new Map<number, string>();
+  const covered = new Set<string>();
+  for (const [, cls, method] of pairs) {
+    const at = definitions(lines, cls!);
+    if (at.length !== 1) continue;
+    const [from, to] = blockAt(lines, at[0]!);
+    const inside = definitions(lines, method!).filter((l) => l > from && l <= to);
+    if (inside.length > 1) return null;
+    if (inside.length === 1) {
+      found.set(inside[0]!, `${cls}.${method}`);
+      covered.add(cls!).add(method!);
+    }
+  }
+  for (const name of symbolsIn(text)) {
+    if (covered.has(name)) continue;
+    const at = definitions(lines, name);
+    if (at.length > 1) return null;
+    if (at.length === 1) found.set(at[0]!, name);
+  }
+  if (found.size !== 1) return null;
+  const [line, name] = [...found][0]!;
+  return { line, name };
+}
+
+/**
+ * Which outdated links can be moved with certainty. Uses git first (the very
+ * line that was cited, wherever it is now), then the only definition of the
+ * name in the step. Anything else is left for review. Nothing is written.
+ */
+export async function planRepair(root: string, map: FlowMap): Promise<RepairPlan> {
+  const next = structuredClone(map);
+  const report = await checkRefs(root, map);
+  if (report.noSource) return { moves: [], review: report.stale, map };
+  const stale = new Map(report.stale.map((s) => [`${s.where}\0${s.ref}`, s]));
+  const moves: LinkMove[] = [];
+  const review: StaleRef[] = [];
+  const changed = stale.size ? await movesSinceMap(root, map) : new Map<string, FileChange>();
+  const texts = new Map<string, string[] | null>();
+  const load = async (file: string) => {
+    if (!texts.has(file)) texts.set(file, await fs.readFile(path.join(root, file), "utf8").then((t) => t.split(/\r?\n/), () => null));
+    return texts.get(file)!;
+  };
+  for (const t of targets(next)) {
+    const s = stale.get(`${t.where}\0${t.ref}`);
+    if (!s) continue;
+    const { file, line, end } = parseRef(t.ref);
+    const span = end && line ? end - line : 0;
+    const c = changed.get(file);
+    const renamed = c?.status === "renamed" && c.from === file;
+    const now = renamed ? c.file : file;
+    const lines = s.problem.startsWith("points outside") ? null : await load(now);
+    const at = (l: number) => `${now}:${l}${span ? `-${Math.min(l + span, lines!.length)}` : ""}`;
+    const move = (to: string, why: string) => {
+      moves.push({ where: t.where, from: t.ref, to, why });
+      t.set(to);
+    };
+    if (!lines) {
+      review.push(s);
+      continue;
+    }
+    if (renamed && line === undefined) {
+      move(now, "git shows the file was renamed");
+      continue;
+    }
+    // Git knows where that exact line went, and the name in the step is there.
+    const moved = c?.hunks && line ? movedLine(c.hunks, line) : null;
+    if (moved && (moved !== line || renamed) && moved <= lines.length) {
+      const near = lines.slice(Math.max(0, moved - 1 - NEAR), moved + NEAR).join("\n");
+      if (t.symbols.some((x) => new RegExp(`\\b${escape(x)}\\b`).test(near))) {
+        move(at(moved), "git shows the same line moved here");
+        continue;
+      }
+    }
+    const only = t.text ? onlyPlace(lines, t.text) : null;
+    if (only) move(at(only.line), `the only definition of ${only.name}`);
+    else review.push(s);
+  }
+  return { moves, review, map: moves.length ? next : map };
 }

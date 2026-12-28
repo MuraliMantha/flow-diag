@@ -1,10 +1,13 @@
 /**
- * Swimlane layout for one business process. Lanes are horizontal bands (the
- * actor who starts it first, other actors, then System, outside parties
- * last); time runs left to right. The happy path (first `next` of every node,
- * first branch of every decision) sits on one straight row; other branches go
- * on rows below it in their lane. Pure and dependency-free.
+ * Layout for one business process ("journey"). Each person or system is a
+ * column (whoever starts it first, other people, then System, outside parties
+ * last) and time runs top to bottom, so a long journey scrolls like a page.
+ * The main path (first `next` of every node, first branch of every decision)
+ * uses the first slot of its column; other branches go beside it. Ways that
+ * only lead to a failure can be folded away. Boxes grow with their text: no
+ * label is ever cut. Pure and dependency-free.
  */
+import { routeGrid, wrapText, type GridEdge, type GridItem } from "./grid-route.js";
 import { SYSTEM_LANE } from "./model.js";
 import type { FlowMap, Process, ProcessNode } from "./schema.js";
 
@@ -12,18 +15,22 @@ export interface Lane {
   id: string;
   name: string;
   kind: string;
-  y: number;
-  height: number;
-  rows: number;
+  x: number;
+  width: number;
+  slots: number;
 }
 
 export interface LaneNode {
   id: string;
   type: ProcessNode["type"];
   label: string;
+  /** The label wrapped to the box (for exports; the page wraps by itself). */
+  lines: string[];
   lane: string;
-  col: number;
+  /** Position in time, from the top. */
   row: number;
+  /** Position inside the lane, from the left. */
+  slot: number;
   happy: boolean;
   /** Centre. */
   x: number;
@@ -40,42 +47,57 @@ export interface LaneEdge {
   happy: boolean;
   back: boolean;
   points: Array<{ x: number; y: number }>;
-  /** Where to put the branch label, if any. */
-  labelAt?: { x: number; y: number };
+  /** The branch label: its lines and the centre of its pill. */
+  tag?: { lines: string[]; x: number; y: number; w: number; h: number };
+}
+
+/** Failure paths hidden behind the step they leave from. */
+export interface Fold {
+  from: string;
+  /** How many ways it can fail. */
+  count: number;
+  /** All hidden nodes behind this step. */
+  nodes: string[];
+  /** Where the "+2 ways this can fail" button goes (its top centre). */
+  x: number;
+  y: number;
 }
 
 export interface SwimlaneLayout {
   width: number;
   height: number;
-  laneHeader: number;
+  headerHeight: number;
   lanes: Lane[];
   nodes: LaneNode[];
   edges: LaneEdge[];
+  /** Steps that have failure paths, hidden or not. */
+  folds: Array<Fold & { open: boolean }>;
   /** Node ids along the happy path, in order. */
   happyPath: string[];
 }
 
 export const LANE = {
-  header: 132,
-  pad: 28,
-  col: 210,
-  row: 104,
-  lanePad: 14,
-  stepW: 168,
-  stepH: 58,
-  decisionW: 150,
-  decisionH: 82,
-  circle: 40,
+  header: 44,
+  pad: 14,
+  slot: 224,
+  box: 192,
+  /** 13px text. */
+  line: 18,
+  chars: 23,
+  fold: 24,
+  tagLine: 15,
+  tagChars: 24,
 } as const;
 
 export function nextOf(n: ProcessNode): Array<{ to: string; when?: string }> {
   return (n.next ?? []).map((x) => (typeof x === "string" ? { to: x } : { to: x.to, when: x.when }));
 }
 
-function sizeOf(type: ProcessNode["type"]): { w: number; h: number } {
-  if (type === "start" || type === "end") return { w: LANE.circle, h: LANE.circle };
-  if (type === "decision") return { w: LANE.decisionW, h: LANE.decisionH };
-  return { w: LANE.stepW, h: LANE.stepH };
+function sizeOf(type: ProcessNode["type"], label: string): { w: number; h: number; lines: string[] } {
+  // A decision loses width to its pointed ends, the start and end to their round ones.
+  const chars = type === "decision" ? LANE.chars - 5 : type === "step" || type === "failure" ? LANE.chars : LANE.chars - 2;
+  const lines = wrapText(label, chars);
+  return { w: LANE.box, h: Math.max(44, lines.length * LANE.line + (type === "decision" ? 26 : 20)), lines };
 }
 
 /** Follow the first way out of every node from the start, until an end, a failure or a loop. */
@@ -111,145 +133,201 @@ function laneOfNodes(p: Process): Map<string, string> {
   return lane;
 }
 
-export function swimlaneLayout(map: FlowMap, p: Process): SwimlaneLayout {
+/**
+ * Failure paths by the step they leave from: the nodes that are off the happy
+ * path and can only ever end in a failure.
+ */
+export function failurePaths(p: Process): Map<string, string[]> {
+  const byId = new Map(p.nodes.map((n) => [n.id, n]));
+  const happy = new Set(happyPath(p));
+  const fails = (id: string, seen: Set<string>): boolean => {
+    if (happy.has(id)) return false;
+    if (seen.has(id)) return true;
+    seen.add(id);
+    const n = byId.get(id);
+    if (!n || n.type === "end") return false;
+    const ways = nextOf(n);
+    return ways.length === 0 ? n.type === "failure" : ways.every((w) => fails(w.to, seen));
+  };
+  const dead = new Set(p.nodes.filter((n) => fails(n.id, new Set())).map((n) => n.id));
+  const out = new Map<string, string[]>();
+  for (const n of p.nodes) {
+    if (dead.has(n.id)) continue;
+    const behind = new Set<string>();
+    const queue = nextOf(n).map((w) => w.to).filter((id) => dead.has(id));
+    while (queue.length) {
+      const id = queue.pop()!;
+      if (behind.has(id)) continue;
+      behind.add(id);
+      queue.push(...nextOf(byId.get(id)!).map((w) => w.to));
+    }
+    if (behind.size) out.set(n.id, [...behind]);
+  }
+  return out;
+}
+
+export interface SwimlaneOptions {
+  /** Steps whose failure paths are shown; "all" (the default) folds nothing. */
+  open?: "all" | ReadonlySet<string>;
+}
+
+export function swimlaneLayout(map: FlowMap, p: Process, options: SwimlaneOptions = {}): SwimlaneLayout {
+  const openFolds = options.open ?? "all";
   const byId = new Map(p.nodes.map((n) => [n.id, n]));
   const laneOf = laneOfNodes(p);
   const actorKind = (id: string) => (id === SYSTEM_LANE ? "system-lane" : map.actors.find((a) => a.id === id)?.kind ?? "person");
 
+  const failures = failurePaths(p);
+  const isOpen = (from: string) => openFolds === "all" || openFolds.has(from);
+  const hidden = new Set([...failures.values()].flat());
+  for (const [from, nodes] of failures) if (isOpen(from)) for (const id of nodes) hidden.delete(id);
+  const shown = p.nodes.filter((n) => !hidden.has(n.id));
+
   // Lane order: the starting actor, other people/callers, System, outside parties.
   const used = [...new Set([p.actor, ...p.nodes.map((n) => laneOf.get(n.id)!)])];
   const rank = (id: string) => (id === p.actor ? 0 : id === SYSTEM_LANE ? 2 : actorKind(id) === "external" ? 3 : 1);
-  const laneIds = used.sort((a, b) => rank(a) - rank(b) || used.indexOf(a) - used.indexOf(b));
+  const visible = new Set([p.actor, ...shown.map((n) => laneOf.get(n.id)!)]);
+  const laneIds = used.filter((l) => visible.has(l)).sort((a, b) => rank(a) - rank(b) || used.indexOf(a) - used.indexOf(b));
 
-  // Columns and rows.
+  // Rows (time) and slots (beside each other inside a lane).
   const happy = happyPath(p);
-  const place = new Map<string, { col: number; row: number }>();
-  happy.forEach((id, i) => place.set(id, { col: i, row: 0 }));
-  const taken = new Set<string>(happy.map((id, i) => `${laneOf.get(id)}|${i}|0`));
+  const place = new Map<string, { row: number; slot: number }>();
+  const taken = new Set<string>();
+  const put = (id: string, row: number) => {
+    let slot = 0;
+    while (taken.has(`${laneOf.get(id)}|${row}|${slot}`)) slot++;
+    taken.add(`${laneOf.get(id)}|${row}|${slot}`);
+    place.set(id, { row, slot });
+  };
+  happy.forEach((id, i) => put(id, i));
   const queue = [...happy];
   while (queue.length) {
     const id = queue.shift()!;
-    const from = place.get(id)!;
     for (const x of nextOf(byId.get(id)!)) {
-      if (place.has(x.to) || !byId.has(x.to)) continue;
-      const lane = laneOf.get(x.to)!;
-      const col = from.col + 1;
-      let row = from.row > 0 && laneOf.get(id) === lane ? from.row : 1;
-      while (taken.has(`${lane}|${col}|${row}`)) row++;
-      taken.add(`${lane}|${col}|${row}`);
-      place.set(x.to, { col, row });
+      if (place.has(x.to) || hidden.has(x.to) || !byId.has(x.to)) continue;
+      put(x.to, place.get(id)!.row + 1);
       queue.push(x.to);
     }
   }
   // Anything not reachable (invalid maps only): park it at the end.
-  let spare = Math.max(0, ...[...place.values()].map((v) => v.col)) + 1;
-  for (const n of p.nodes) if (!place.has(n.id)) place.set(n.id, { col: spare++, row: 1 });
+  let spare = Math.max(0, ...[...place.values()].map((v) => v.row)) + 1;
+  for (const n of shown) if (!place.has(n.id)) put(n.id, spare++);
 
-  const rowsIn = new Map<string, number>();
-  for (const n of p.nodes) {
-    const l = laneOf.get(n.id)!;
-    rowsIn.set(l, Math.max(rowsIn.get(l) ?? 1, place.get(n.id)!.row + 1));
-  }
   const lanes: Lane[] = [];
-  let y = LANE.pad;
+  let x = 0;
   for (const id of laneIds) {
-    const rows = rowsIn.get(id) ?? 1;
-    const height = rows * LANE.row + LANE.lanePad;
-    const name = id === SYSTEM_LANE ? "System" : map.actors.find((a) => a.id === id)?.name ?? id;
-    lanes.push({ id, name, kind: actorKind(id), y, height, rows });
-    y += height;
+    const slots = Math.max(1, ...shown.filter((n) => laneOf.get(n.id) === id).map((n) => place.get(n.id)!.slot + 1));
+    const width = slots * LANE.slot + LANE.pad * 2;
+    lanes.push({ id, name: id === SYSTEM_LANE ? "System" : map.actors.find((a) => a.id === id)?.name ?? id, kind: actorKind(id), x, width, slots });
+    x += width;
   }
   const laneById = new Map(lanes.map((l) => [l.id, l]));
-  const cols = Math.max(...[...place.values()].map((v) => v.col)) + 1;
+  const channels = lanes.flatMap((l) => Array.from({ length: l.slots + 1 }, (_, i) => l.x + LANE.pad + i * LANE.slot));
 
-  const nodes: LaneNode[] = p.nodes.map((n) => {
+  const draft = shown.map((n) => {
     const at = place.get(n.id)!;
     const lane = laneById.get(laneOf.get(n.id)!)!;
-    const size = sizeOf(n.type);
-    return {
-      id: n.id,
-      type: n.type,
-      label: n.label,
-      lane: lane.id,
-      col: at.col,
-      row: at.row,
-      happy: happy.includes(n.id),
-      x: LANE.header + LANE.pad + at.col * LANE.col + LANE.col / 2,
-      y: lane.y + LANE.lanePad / 2 + at.row * LANE.row + LANE.row / 2,
-      ...size,
-    };
+    return { id: n.id, type: n.type, label: n.label, lane: lane.id, ...at, happy: happy.includes(n.id), x: lane.x + LANE.pad + (at.slot + 0.5) * LANE.slot, ...sizeOf(n.type, n.label) };
   });
-  const nodeById = new Map(nodes.map((n) => [n.id, n]));
-  const bottom = y;
+  const nodeById = new Map(draft.map((n) => [n.id, n]));
 
-  const edges: LaneEdge[] = [];
-  let backLane = 0;
-  for (const n of p.nodes) {
+  // Lines. The way that goes straight down leaves from the middle, the others from either side.
+  interface Link extends GridEdge {
+    label?: string;
+    happy: boolean;
+    back: boolean;
+  }
+  const incoming = new Map<string, Set<string>>();
+  for (const n of shown) for (const w of nextOf(n)) if (nodeById.has(w.to)) incoming.set(w.to, new Set([...(incoming.get(w.to) ?? []), n.id]));
+  const links: Link[] = [];
+  for (const n of shown) {
     const a = nodeById.get(n.id)!;
-    nextOf(n).forEach((x, i) => {
-      const b = nodeById.get(x.to);
-      if (!b) return;
-      const isHappy = a.happy && b.happy && happy.indexOf(b.id) === happy.indexOf(a.id) + 1 && i === 0;
-      const back = b.col <= a.col;
-      let points: Array<{ x: number; y: number }>;
-      let labelAt: { x: number; y: number } | undefined;
-      if (back) {
-        // Loop back underneath everything.
-        const yy = bottom + 14 + 12 * backLane++;
-        points = [
-          { x: a.x, y: a.y + a.h / 2 },
-          { x: a.x, y: yy },
-          { x: b.x, y: yy },
-          { x: b.x, y: b.y + b.h / 2 },
-        ];
-        labelAt = { x: a.x + 6, y: a.y + a.h / 2 + 16 };
-      } else if (Math.abs(a.y - b.y) < 1) {
-        points = [
-          { x: a.x + a.w / 2, y: a.y },
-          { x: b.x - b.w / 2, y: b.y },
-        ];
-        labelAt = { x: a.x + a.w / 2 + 6, y: a.y - 8 };
-      } else if (n.type === "decision" && i > 0) {
-        // A side branch leaves a diamond from its bottom (or top) corner.
-        const down = b.y > a.y;
-        const sy = a.y + (down ? a.h / 2 : -a.h / 2);
-        points = [
-          { x: a.x, y: sy },
-          { x: a.x, y: b.y },
-          { x: b.x - b.w / 2, y: b.y },
-        ];
-        labelAt = { x: a.x + 6, y: sy + (down ? 16 : -8) };
-      } else {
-        const mx = a.x + a.w / 2 + (b.x - b.w / 2 - (a.x + a.w / 2)) / 2;
-        points = [
-          { x: a.x + a.w / 2, y: a.y },
-          { x: mx, y: a.y },
-          { x: mx, y: b.y },
-          { x: b.x - b.w / 2, y: b.y },
-        ];
-        labelAt = { x: a.x + a.w / 2 + 6, y: a.y - 8 };
-      }
-      edges.push({
+    const ways = nextOf(n).filter((w, i, all) => nodeById.has(w.to) && all.findIndex((o) => o.to === w.to) === i);
+    const main = [...ways].sort((p1, p2) => Math.abs(nodeById.get(p1.to)!.x - a.x) - Math.abs(nodeById.get(p2.to)!.x - a.x))[0];
+    let left = 0;
+    let right = 0;
+    for (const w of ways) {
+      const b = nodeById.get(w.to)!;
+      const side = w === main ? 0 : b.x < a.x ? -34 * ++left : 34 * ++right;
+      const labels = nextOf(n).filter((o) => o.to === w.to && o.when).map((o) => o.when!);
+      links.push({
         id: `${a.id}>${b.id}`,
         from: a.id,
         to: b.id,
-        ...(x.when ? { label: x.when, labelAt } : {}),
-        happy: isHappy,
-        back,
-        points,
+        x1: a.x + Math.max(-a.w / 2 + 16, Math.min(a.w / 2 - 16, side)),
+        x2: b.x,
+        bundle: (incoming.get(b.id)?.size ?? 0) > 1 ? `to:${b.id}` : `${a.id}>${b.id}`,
+        style: "down",
+        ...(labels.length ? { label: labels.join(" or ") } : {}),
+        happy: a.happy && b.happy && happy.indexOf(b.id) === happy.indexOf(a.id) + 1 && nextOf(n)[0]?.to === b.id,
+        back: b.row <= a.row,
       });
-    });
+    }
   }
 
-  return {
-    width: LANE.header + LANE.pad * 2 + cols * LANE.col,
-    height: bottom + LANE.pad + (backLane ? 14 + 12 * backLane : 0),
-    laneHeader: LANE.header,
-    lanes,
-    nodes,
-    edges,
-    happyPath: happy,
-  };
+  // Branch labels sit just above the box they lead to; when several steps lead there, just below the step they leave.
+  const tags = new Map<string, { lines: string[]; w: number; h: number; atSource: boolean }>();
+  const above: Record<number, number> = {};
+  const below: Record<number, number> = {};
+  for (const l of links) {
+    if (!l.label) continue;
+    const atSource = (incoming.get(l.to)?.size ?? 0) > 1;
+    const lines = wrapText(l.label, atSource ? 14 : LANE.tagChars);
+    const tag = { lines, w: Math.max(...lines.map((t) => t.length)) * 6.8 + 16, h: lines.length * LANE.tagLine + 6, atSource };
+    tags.set(l.id, tag);
+    if (atSource) above[nodeById.get(l.from)!.row + 1] = Math.max(above[nodeById.get(l.from)!.row + 1] ?? 0, tag.h + 8);
+    else below[nodeById.get(l.to)!.row] = Math.max(below[nodeById.get(l.to)!.row] ?? 0, tag.h + 14);
+  }
+  // Room for the "+2 ways this can fail" button under a step.
+  for (const from of failures.keys()) {
+    const n = nodeById.get(from);
+    if (n) above[n.row + 1] = Math.max(above[n.row + 1] ?? 0, LANE.fold + 8);
+  }
+
+  const items: GridItem[] = draft.map((n) => ({ id: n.id, row: n.row, x: n.x, w: n.w, h: n.h }));
+  const grid = routeGrid(items, links, { channels, above, below, minGap: 28 });
+  const top = LANE.header + 20;
+  const nodes: LaneNode[] = draft.map((n) => ({ ...n, y: top + grid.rowY[n.row]! + grid.rowH[n.row]! / 2 }));
+  const placed = new Map(nodes.map((n) => [n.id, n]));
+
+  const edges: LaneEdge[] = links.map((l) => {
+    const a = placed.get(l.from)!;
+    const b = placed.get(l.to)!;
+    const t = tags.get(l.id);
+    return {
+      id: l.id,
+      from: l.from,
+      to: l.to,
+      ...(l.label ? { label: l.label } : {}),
+      happy: l.happy,
+      back: l.back,
+      points: grid.routes.get(l.id)!.map((q) => ({ x: q.x, y: q.y + top })),
+      ...(t
+        ? {
+            tag: t.atSource
+              ? { lines: t.lines, x: l.x1 + (l.x1 < a.x ? -t.w / 2 + 10 : l.x1 > a.x ? t.w / 2 - 10 : 0), y: a.y + a.h / 2 + 6 + t.h / 2, w: t.w, h: t.h }
+              : { lines: t.lines, x: b.x, y: b.y - b.h / 2 - 12 - t.h / 2, w: t.w, h: t.h },
+          }
+        : {}),
+    };
+  });
+
+  const folds = [...failures].flatMap(([from, list]) => {
+    const n = placed.get(from);
+    if (!n) return [];
+    const count = Math.max(1, list.filter((id) => byId.get(id)!.type === "failure").length);
+    return [{ from, count, nodes: list, x: n.x + n.w / 2, y: n.y + n.h / 2 + 4, open: isOpen(from) }];
+  });
+
+  return { width: x, height: top + grid.height + 24, headerHeight: LANE.header, lanes, nodes, edges, folds, happyPath: happy };
+}
+
+/** The outline of a step: round ends for start, end and wait; pointed sides for a decision. */
+export function nodePath(n: Pick<LaneNode, "type" | "x" | "y" | "w" | "h">): string {
+  const [l, r, t, b] = [n.x - n.w / 2, n.x + n.w / 2, n.y - n.h / 2, n.y + n.h / 2];
+  if (n.type === "decision") return `M ${l} ${n.y} L ${l + 18} ${t} H ${r - 18} L ${r} ${n.y} L ${r - 18} ${b} H ${l + 18} Z`;
+  const c = n.type === "start" || n.type === "end" || n.type === "wait" ? Math.min(22, n.h / 2) : 9;
+  return `M ${l + c} ${t} H ${r - c} Q ${r} ${t} ${r} ${t + c} V ${b - c} Q ${r} ${b} ${r - c} ${b} H ${l + c} Q ${l} ${b} ${l} ${b - c} V ${t + c} Q ${l} ${t} ${l + c} ${t} Z`;
 }
 
 /** The path a play-through takes: the happy path, except at decisions where a branch was picked. */

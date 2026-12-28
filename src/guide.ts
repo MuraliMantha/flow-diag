@@ -22,6 +22,10 @@ Work through the phases in order without stopping to ask. Call get_status first:
 7. Processes. One per real business capability (typically 30-80 for an app; CRUD-only admin screens can share one "Manage reference data" process), saved with save_process: actor, trigger, outcome, nodes (start, step, decision, wait, end, failure) in plain business words with actor lanes, decisions with labelled branches, failure paths. Link each step to the trace steps that implement it (implementedBy); one process often spans several traces (checkout + payment webhook + welcome email).
 8. Check and show. Run check_refs and fix stale references, call open_map, and report coverage per area, the process count, likely steps and anything you could not confirm. If you must stop early, say so: the next run resumes from get_status.
 
+Keeping it true, and using it:
+- After code changes, do not re-map. Call refresh_links, then impact with since_map: true; re-read only the affected traces and save_trace the ones that changed or mark_checked the ones still right.
+- Before reading code you do not know, call explain with the topic, file or endpoint. Before finishing a change, call impact and report the affected processes and rules, and the changed files the map does not know (unknown is never "no impact").
+
 Writing rules:
 - Never invent endpoints, functions, files, services or business rules.
 - Process labels: no code names. Trace actions: always code names.

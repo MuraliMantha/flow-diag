@@ -5,6 +5,7 @@
  * boundary. Rows go down in time. Pure and dependency-free, shared by the
  * viewer and the tests.
  */
+import { wrapText } from "./grid-route.js";
 import type { FlowMap, Trace } from "./schema.js";
 
 export interface Participant {
@@ -32,12 +33,15 @@ export type SeqRow =
       async: boolean;
       likely: boolean;
       label: string;
+      /** The label wrapped to the room it has. */
+      lines: string[];
       condition?: string;
     }
-  | { type: "return"; n: number; y: number; x1: number; x2: number; label: string };
+  | { type: "return"; n: number; y: number; x1: number; x2: number; label: string; lines: string[] };
 
 export interface SeqFrame {
   label: string;
+  lines: string[];
   y0: number;
   y1: number;
   x0: number;
@@ -62,11 +66,14 @@ export interface SequenceLayout {
 export const SEQ = {
   pad: 24,
   header: 64,
+  /** Narrowest column when the diagram has to fit the screen. */
+  tightCol: 148,
   minCol: 170,
   maxCol: 240,
   stepRow: 56,
   selfRow: 76,
   returnRow: 38,
+  line: 15,
   breakRow: 34,
 } as const;
 
@@ -83,7 +90,11 @@ function describe(map: FlowMap, id: string): Omit<Participant, "x"> {
   return { id, name: id, type: "unknown", kind: "unknown", external: false };
 }
 
-export function sequenceLayout(map: FlowMap, trace: Trace): SequenceLayout {
+/** Characters that fit in `px`: 13px mono for labels. */
+const chars = (px: number, per = 7.9) => Math.max(8, Math.floor(px / per));
+
+/** `room`: the width of the canvas. Columns get narrower to fit it, down to a readable minimum. */
+export function sequenceLayout(map: FlowMap, trace: Trace, room = Infinity): SequenceLayout {
   const seen: string[] = [];
   for (const s of trace.steps) for (const id of [s.from, s.to]) if (!seen.includes(id)) seen.push(id);
   const described = seen.map((id) => describe(map, id));
@@ -93,7 +104,8 @@ export function sequenceLayout(map: FlowMap, trace: Trace): SequenceLayout {
   const ordered = [...callers, ...internal, ...outside];
 
   const longest = Math.max(...ordered.map((p) => Math.max(p.name.length * 7.4, (p.sub ?? "").length * 6.6)), 0);
-  const colWidth = Math.round(Math.min(SEQ.maxCol, Math.max(SEQ.minCol, longest + 70)));
+  const natural = Math.min(SEQ.maxCol, Math.max(SEQ.minCol, longest + 70));
+  const colWidth = Math.floor(Math.min(natural, Math.max(SEQ.tightCol, (room - SEQ.pad * 2) / Math.max(1, ordered.length))));
   const participants: Participant[] = ordered.map((p, i) => ({ ...p, x: SEQ.pad + i * colWidth + colWidth / 2 }));
   const xOf = new Map(participants.map((p) => [p.id, p.x]));
 
@@ -102,6 +114,7 @@ export function sequenceLayout(map: FlowMap, trace: Trace): SequenceLayout {
   const stepTop: Record<number, number> = {};
   let y = SEQ.header + 20;
   let open: SeqFrame | null = null;
+  let right = 0;
   const closeFrame = () => {
     if (open) {
       open.y1 = y + 4;
@@ -116,8 +129,17 @@ export function sequenceLayout(map: FlowMap, trace: Trace): SequenceLayout {
       closeFrame();
       if (s.condition) {
         y += 8;
-        open = { label: s.condition, y0: y, y1: y, x0: Infinity, x1: -Infinity, steps: [] };
-        y += 22;
+        // The label gets the width of all the steps under this condition.
+        let x0 = Infinity;
+        let x1 = -Infinity;
+        for (let j = i; j < trace.steps.length && trace.steps[j]!.condition === s.condition; j++) {
+          const at = [xOf.get(trace.steps[j]!.from)!, xOf.get(trace.steps[j]!.to)!];
+          x0 = Math.min(x0, ...at);
+          x1 = Math.max(x1, ...at);
+        }
+        const lines = wrapText(`only when ${s.condition}`, chars(x1 - x0 + colWidth - 44, 6.8));
+        open = { label: s.condition, lines, y0: y, y1: y, x0: Infinity, x1: -Infinity, steps: [] };
+        y += 22 + (lines.length - 1) * SEQ.line;
       }
     }
     stepTop[n] = y;
@@ -128,11 +150,13 @@ export function sequenceLayout(map: FlowMap, trace: Trace): SequenceLayout {
     const x1 = xOf.get(s.from)!;
     const x2 = xOf.get(s.to)!;
     const self = s.from === s.to;
-    const h = self ? SEQ.selfRow : SEQ.stepRow;
+    const lines = wrapText(s.label, chars(self ? colWidth - 62 : Math.abs(x2 - x1) - 44));
+    const h = self ? SEQ.selfRow + Math.max(0, lines.length - 2) * SEQ.line : SEQ.stepRow + (lines.length - 1) * SEQ.line;
+    if (self) right = Math.max(right, x1 + 48 + Math.max(...lines.map((l) => l.length)) * 7.9 + 8);
     rows.push({
       type: "step",
       n,
-      y: y + h - 18,
+      y: self ? y + SEQ.selfRow - 18 : y + h - 18,
       x1,
       x2,
       self,
@@ -140,6 +164,7 @@ export function sequenceLayout(map: FlowMap, trace: Trace): SequenceLayout {
       async: s.async,
       likely: s.confidence === "likely",
       label: s.label,
+      lines,
       ...(s.condition ? { condition: s.condition } : {}),
     });
     y += h;
@@ -150,8 +175,10 @@ export function sequenceLayout(map: FlowMap, trace: Trace): SequenceLayout {
       f.x1 = Math.max(f.x1, x1, x2);
     }
     if (s.returns && !self) {
-      rows.push({ type: "return", n, y: y + SEQ.returnRow - 16, x1: x2, x2: x1, label: s.returns });
-      y += SEQ.returnRow;
+      const back = wrapText(s.returns, chars(Math.abs(x2 - x1) - 20, 6));
+      const extra = (back.length - 1) * SEQ.line;
+      rows.push({ type: "return", n, y: y + extra + SEQ.returnRow - 16, x1: x2, x2: x1, label: s.returns, lines: back });
+      y += SEQ.returnRow + extra;
     }
   });
   closeFrame();
@@ -167,7 +194,7 @@ export function sequenceLayout(map: FlowMap, trace: Trace): SequenceLayout {
       : null;
 
   return {
-    width: SEQ.pad * 2 + participants.length * colWidth,
+    width: Math.ceil(Math.max(SEQ.pad * 2 + participants.length * colWidth, right)),
     height: y + 36,
     colWidth,
     headerHeight: SEQ.header,

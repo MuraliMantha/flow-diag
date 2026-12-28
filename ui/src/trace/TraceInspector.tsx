@@ -32,7 +32,7 @@ export function TraceInspector({ map, root, trace, step, onStep, onShowArchitect
         <section className="panel">
           <p className="eyebrow">
             Step {step} of {trace.steps.length} · <span className={`fam-text-${edgeFamily(s.kind)}`}>{s.kind}</span>
-            {s.async ? " · async" : ""}
+            {s.async ? " · does not wait" : ""}
           </p>
           <h2 className="panel-title">{s.label}</h2>
           <p className="muted">
@@ -49,14 +49,14 @@ export function TraceInspector({ map, root, trace, step, onStep, onShowArchitect
               <h3 className="subhead">Code</h3>
               <ul className="code-list">
                 {s.code.map((c) => (
-                  <CodeRef key={c} root={root} value={c} />
+                  <CodeRef key={c} root={root} value={c} preview />
                 ))}
               </ul>
             </>
           ) : null}
           {business.length ? (
             <>
-              <h3 className="subhead">Business step</h3>
+              <h3 className="subhead">Step in the journey</h3>
               <div className="chips">
                 {business.map((b) => (
                   <button key={`${b.process}:${b.node}`} type="button" className="chip" onClick={() => onOpenProcess(b.process, b.node)} title={`Open "${b.processName}" (P)`}>
@@ -73,7 +73,7 @@ export function TraceInspector({ map, root, trace, step, onStep, onShowArchitect
       <section className="panel">
         {!s ? (
           <>
-            <p className="eyebrow">Trace · {trace.area}</p>
+            <p className="eyebrow">How it works in code · {map.domains.find((d) => d.id === trace.area)?.name ?? trace.area}</p>
             <h2 className="panel-title">{trace.name}</h2>
             {trace.entry ? (
               <p className="muted mono small">
@@ -85,12 +85,12 @@ export function TraceInspector({ map, root, trace, step, onStep, onShowArchitect
             </p>
           </>
         ) : null}
-        <h3 className="subhead">On the architecture map</h3>
+        <h3 className="subhead">Where this happens</h3>
         <MiniArch map={map} traceId={trace.id} step={step} onOpen={onShowArchitecture} />
         {processes.length ? (
           <>
             <h3 className="subhead">
-              Business processes <span className="count">{processes.length}</span>
+              Journeys <span className="count">{processes.length}</span>
             </h3>
             <div className="chips">
               {processes.map((p) => (
@@ -103,7 +103,8 @@ export function TraceInspector({ map, root, trace, step, onStep, onShowArchitect
         ) : null}
         {!s ? (
           <>
-            <h3 className="subhead">Steps</h3>
+            <details className="fold">
+              <summary>All steps <span className="count">{trace.steps.length}</span></summary>
             <ol className="step-list">
               {trace.steps.map((x, i) => (
                 <li key={i}>
@@ -115,12 +116,13 @@ export function TraceInspector({ map, root, trace, step, onStep, onShowArchitect
                 </li>
               ))}
             </ol>
+            </details>
           </>
         ) : null}
         {trace.covers.length ? (
           <>
             <h3 className="subhead">
-              Covers <span className="count">{trace.covers.length}</span>
+              Entry points it explains <span className="count">{trace.covers.length}</span>
             </h3>
             <ul className="entry-list">
               {trace.covers.map((c) => (
@@ -136,8 +138,8 @@ export function TraceInspector({ map, root, trace, step, onStep, onShowArchitect
       <section className="panel panel-hint">
         <ul className="shortcut-list">
           <li><kbd>←</kbd> <kbd>→</kbd> step, <kbd>Space</kbd> play</li>
-          <li><kbd>A</kbd> show on the architecture map</li>
-          <li><kbd>P</kbd> open the business process</li>
+          <li><kbd>A</kbd> show on the architecture picture</li>
+          <li><kbd>P</kbd> open the journey</li>
           <li><kbd>Esc</kbd> clear the step</li>
         </ul>
       </section>

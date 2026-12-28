@@ -1,5 +1,5 @@
 import { forwardRef, useMemo, useState } from "react";
-import { ARCH_LEVELS, LEVEL_NAMES, type ArchLevel } from "../../../src/shared/arch";
+import { ARCH_LEVELS, LEVEL_NAMES, LEVEL_TERMS, type ArchLevel } from "../../../src/shared/arch";
 import type { FlowMap } from "../../../src/shared/schema";
 import { SearchIcon } from "../components/Icons";
 import { tone } from "./ArchitectureView";
@@ -41,9 +41,6 @@ export const ArchNav = forwardRef<HTMLInputElement, Props>(function ArchNav({ ma
 
   return (
     <aside className="sidebar" aria-label="Architecture">
-      <div className="sidebar-heading">
-        <h2>Levels</h2>
-      </div>
       <div className="level-switch" role="tablist" aria-label="Architecture level">
         {ARCH_LEVELS.map((lv) => (
           <button
@@ -54,22 +51,22 @@ export const ArchNav = forwardRef<HTMLInputElement, Props>(function ArchNav({ ma
             className={`level-btn${level === lv ? " is-active" : ""}`}
             disabled={lv === 3 && map.domains.length === 0}
             onClick={() => onNavigate(lv, lv === 3 ? focus ?? map.domains[0]?.id : undefined)}
-            title={lv === 3 ? "Modules of one domain" : undefined}
+            title={lv === 3 ? "The code modules of one business area" : undefined}
           >
-            <span className="level-num">L{lv}</span>
             {LEVEL_NAMES[lv]}
+            <span className="level-num">{LEVEL_TERMS[lv]}</span>
           </button>
         ))}
       </div>
 
       <label className="search">
         <SearchIcon />
-        <span className="sr-only">Filter boxes</span>
-        <input ref={searchRef} type="search" placeholder="Filter boxes" value={query} onChange={(e) => setQuery(e.target.value)} />
+        <span className="sr-only">Find a part</span>
+        <input ref={searchRef} type="search" placeholder="Find a part" value={query} onChange={(e) => setQuery(e.target.value)} />
       </label>
 
       <div className="sidebar-heading">
-        <h2>Containers</h2>
+        <h2>What runs</h2>
       </div>
       <ul className="nav-list">
         {shownContainers.map((c) => {
@@ -79,7 +76,7 @@ export const ArchNav = forwardRef<HTMLInputElement, Props>(function ArchNav({ ma
               <button
                 type="button"
                 className={`nav-item${selected === `c:${c.id}` ? " is-active" : ""}`}
-                onClick={() => onNavigate(level === 0 || level === 3 ? 1 : level, level === 2 ? focus : undefined, `c:${c.id}`)}
+                onClick={() => onNavigate(level === 0 || level === 3 ? 1 : level, level === 2 && focus === c.id ? focus : undefined, `c:${c.id}`)}
               >
                 <span className={`nav-icon tone-text-${tone(n)}`}>
                   <KindIcon name={iconKey("container", n.kind)} size={14} />
@@ -93,7 +90,7 @@ export const ArchNav = forwardRef<HTMLInputElement, Props>(function ArchNav({ ma
       </ul>
 
       <div className="sidebar-heading">
-        <h2>Domains</h2>
+        <h2>Business areas</h2>
       </div>
       <ul className="nav-list">
         {shownDomains.map((d) => {

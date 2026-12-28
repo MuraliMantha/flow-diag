@@ -15,3 +15,4 @@ Thumbs.db
 
 # Original review notes with client details: keep local (sanitized copy in docs/design/v1-spec.md)
 docs/REDESIGN_REVIEW.md
+e2e/results/

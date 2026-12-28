@@ -7,11 +7,14 @@ import {
   listProjects,
   mapPath,
   readMap,
+  writeMap,
   registerProject,
   resolveProjectRoot,
 } from "./store.js";
 import { parseMapText, readGitMap } from "./export.js";
-import { checkRefs, type RefReport } from "./refs.js";
+import { changesSinceMap, stampSave, type Changes } from "./changes.js";
+import { previewCode, PreviewError } from "./preview.js";
+import { checkRefs, planRepair, type RefReport } from "./refs.js";
 import { PRODUCT, VERSION } from "./version.js";
 
 export interface ServerOptions {
@@ -185,6 +188,12 @@ export async function startServer(options: ServerOptions): Promise<ViewerServer>
     return [`127.0.0.1:${actualPort}`, `localhost:${actualPort}`, `[::1]:${actualPort}`].includes(host);
   }
 
+  /** For answers that carry source code: only our own page may ask. */
+  function assertOwnPage(req: http.IncomingMessage): void {
+    const site = req.headers["sec-fetch-site"];
+    if (site && site !== "same-origin" && site !== "none") throw new HttpError(403, "Cross-origin requests are not allowed");
+  }
+
   function assertSameOrigin(req: http.IncomingMessage): void {
     const origin = req.headers.origin;
     if (origin && origin !== `http://${req.headers.host}`) {
@@ -216,6 +225,8 @@ export async function startServer(options: ServerOptions): Promise<ViewerServer>
   }
 
   const refsCache = new Map<string, { key: string; at: number; report: Promise<RefReport> }>();
+
+  const changesCache = new Map<string, { key: string; at: number; report: Promise<Changes> }>();
 
   async function findProject(id: string) {
     const project = (await listProjects()).find((p) => p.id === id);
@@ -286,6 +297,63 @@ export async function startServer(options: ServerOptions): Promise<ViewerServer>
       return;
     }
 
+    // What changed in the code since the map was checked against it.
+    if (method === "GET" && parts[1] === "changes" && parts.length === 3) {
+      const project = await findProject(parts[2]!);
+      const result = await readMap(project.root);
+      if (result.status !== "ok") throw new HttpError(409, "The map is missing or invalid");
+      const hit = changesCache.get(project.id);
+      const fresh = hit && hit.key === result.modifiedAt && Date.now() - hit.at < REFS_TTL_MS;
+      const entry = fresh ? hit : { key: result.modifiedAt, at: Date.now(), report: changesSinceMap(project.root, result.map) };
+      if (!fresh) {
+        changesCache.set(project.id, entry);
+        entry.report.catch(() => changesCache.delete(project.id));
+      }
+      const c = await entry.report;
+      send(res, 200, { tracked: c.tracked, why: c.why, since: c.since, impact: c.impact });
+      return;
+    }
+
+    // Outdated links that can be moved with certainty: look first (GET), then save (POST).
+    if ((method === "GET" || method === "POST") && parts[1] === "refresh" && parts.length === 3) {
+      if (method === "POST") {
+        assertSameOrigin(req);
+        assertOwnPage(req);
+      }
+      const project = await findProject(parts[2]!);
+      const body = method === "POST" ? ((await readJson(req)) as Record<string, unknown>) : {};
+      const result = await readMap(project.root);
+      if (result.status !== "ok") throw new HttpError(409, "The map is missing or invalid");
+      const plan = await planRepair(project.root, result.map);
+      if (method === "POST") {
+        // Save only what the reader was shown.
+        if (body.modifiedAt !== result.modifiedAt || body.count !== plan.moves.length) throw new HttpError(409, "The map or the code changed in the meantime. Look at the list again.");
+        const saved = await writeMap(project.root, await stampSave(project.root, result.map, plan.map), `${PRODUCT} ${VERSION} refresh`);
+        if (!saved.ok) throw new HttpError(422, saved.errors.slice(0, 5).join("; "));
+        refsCache.delete(project.id);
+        changesCache.delete(project.id);
+        broadcast("map", { projectId: project.id });
+      }
+      send(res, 200, { modifiedAt: result.modifiedAt, moves: plan.moves, review: plan.review.length });
+      return;
+    }
+
+    if (method === "GET" && parts[1] === "code" && parts.length === 3) {
+      assertOwnPage(req);
+      const project = await findProject(parts[2]!);
+      const ref = url.searchParams.get("ref") ?? "";
+      if (!ref || ref.length > 300) throw new HttpError(400, "ref is required");
+      const result = await readMap(project.root);
+      if (result.status !== "ok") throw new HttpError(409, "The map is missing or invalid");
+      try {
+        send(res, 200, await previewCode(project.root, result.map, ref));
+      } catch (err) {
+        if (err instanceof PreviewError) throw new HttpError(404, err.message);
+        throw err;
+      }
+      return;
+    }
+
     if (method === "POST" && parts[1] === "compare" && parts.length === 3) {
       assertSameOrigin(req);
       const project = await findProject(parts[2]!);
@@ -293,7 +361,9 @@ export async function startServer(options: ServerOptions): Promise<ViewerServer>
       try {
         if (body.source === "git") {
           const ref = optionalString(body.ref, "ref") ?? "HEAD";
-          send(res, 200, { label: `git ${ref}`, before: await readGitMap(project.root, ref) });
+          // `optional`: "is there a committed map?" is a question, not an error.
+          const before = body.optional === true ? await readGitMap(project.root, ref).catch(() => null) : await readGitMap(project.root, ref);
+          send(res, 200, { label: `git ${ref}`, before });
         } else if (body.source === "file" && typeof body.content === "string") {
           const name = optionalString(body.name, "name") ?? "file";
           send(res, 200, { label: name, before: parseMapText(body.content, name) });
