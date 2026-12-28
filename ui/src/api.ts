@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import type { Impact } from "../../src/shared/impact";
 import type { FlowMap } from "../../src/shared/schema";
 
 export type MapStatus = "ok" | "missing" | "invalid";
@@ -47,6 +48,25 @@ export const api = {
   forget: (id: string) => request<{ ok: true }>(`/api/projects/${encodeURIComponent(id)}`, { method: "DELETE" }),
   /** Code references that no longer match the code (checked by the server, cached for a minute). */
   refs: (id: string) => request<RefReport>(`/api/refs/${encodeURIComponent(id)}`),
+  /** What changed in the code since the map was checked against it. */
+  changes: (id: string) => request<CodeChanges>(`/api/changes/${encodeURIComponent(id)}`),
+  /** Outdated links that can be moved with certainty; nothing is saved yet. */
+  repairPlan: (id: string) => request<RepairPlan>(`/api/refresh/${encodeURIComponent(id)}`),
+  repair: (id: string, plan: RepairPlan) =>
+    request<RepairPlan>(`/api/refresh/${encodeURIComponent(id)}`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ modifiedAt: plan.modifiedAt, count: plan.moves.length }),
+    }),
+  /** The lines a code link points at. */
+  code: (id: string, ref: string) => request<CodePreview>(`/api/code/${encodeURIComponent(id)}?ref=${encodeURIComponent(ref)}`),
+  /** The committed map, or null when there is none (no git, never committed). */
+  committed: (id: string) =>
+    request<{ before: FlowMap | null }>(`/api/compare/${encodeURIComponent(id)}`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ source: "git", ref: "HEAD", optional: true }),
+    }),
   /** An older map to compare with: the committed one, or a file the user picked. */
   compare: (id: string, body: { source: "git"; ref?: string } | { source: "file"; name: string; content: string }) =>
     request<{ label: string; before: FlowMap }>(`/api/compare/${encodeURIComponent(id)}`, {
@@ -55,6 +75,28 @@ export const api = {
       body: JSON.stringify(body),
     }),
 };
+
+export interface CodeChanges {
+  tracked: boolean;
+  why?: string;
+  since?: string;
+  impact: Impact;
+}
+
+export interface RepairPlan {
+  modifiedAt: string;
+  moves: Array<{ where: string; from: string; to: string; why: string }>;
+  review: number;
+}
+
+export interface CodePreview {
+  file: string;
+  start: number;
+  from: number;
+  to: number;
+  lines: string[];
+  total: number;
+}
 
 export interface StaleRef {
   where: string;

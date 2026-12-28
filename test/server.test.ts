@@ -5,7 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { after, before, describe, it } from "node:test";
 import { startServer, type ViewerServer } from "../src/server.js";
-import { projectId, writeMap } from "../src/store.js";
+import { projectId, registerProject, writeMap } from "../src/store.js";
 import { sampleMap, sampleMapV1 } from "./fixtures.js";
 
 let tmp: string;
@@ -192,5 +192,22 @@ describe("static UI", () => {
     } finally {
       await ui.close();
     }
+  });
+
+  it("answers what changed, plans repairs, and shows code only to its own page", async () => {
+    await registerProject(project);
+    const id = projectId(project);
+    const changes = (await (await fetch(`${server.url}/api/changes/${id}`)).json()) as { tracked: boolean; why?: string };
+    assert.ok(changes.tracked || changes.why);
+    const plan = (await (await fetch(`${server.url}/api/refresh/${id}`)).json()) as { modifiedAt: string; moves: unknown[] };
+    assert.ok(Array.isArray(plan.moves));
+    const post = (body: object, headers: Record<string, string> = {}) =>
+      raw("POST", `/api/refresh/${id}`, { host: `127.0.0.1:${server.port}`, "content-type": "application/json", ...headers }, JSON.stringify(body));
+    assert.equal((await post({ modifiedAt: "old", count: 0 })).status, 409);
+    assert.equal((await post({ modifiedAt: plan.modifiedAt, count: 0 }, { origin: "http://evil.example" })).status, 403);
+    const host = { host: `127.0.0.1:${server.port}` };
+    assert.equal((await raw("GET", `/api/code/${id}?ref=package.json`, host)).status, 404);
+    assert.equal((await raw("GET", `/api/code/${id}?ref=package.json`, { ...host, "sec-fetch-site": "cross-site" })).status, 403);
+    assert.equal((await raw("GET", `/api/code/${id}`, host)).status, 400);
   });
 });

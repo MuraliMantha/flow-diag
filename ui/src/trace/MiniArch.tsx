@@ -1,9 +1,8 @@
-import { useEffect, useMemo, useState } from "react";
+import { useMemo } from "react";
 import { architectureGraph, traceEdgesL1 } from "../../../src/shared/arch";
-import type { ArchLayout } from "../../../src/shared/arch-layout";
+import { layoutArchitecture } from "../../../src/shared/band-layout";
 import type { FlowMap } from "../../../src/shared/schema";
 import { tone } from "../arch/ArchitectureView";
-import { layout as runLayout } from "../arch/elk";
 
 interface Props {
   map: FlowMap;
@@ -16,21 +15,8 @@ const WIDTH = 292;
 
 /** A small containers-level map with the trace's path drawn on it and numbered. */
 export function MiniArch({ map, traceId, step, onOpen }: Props) {
-  const graph = useMemo(() => architectureGraph(map, 1), [map]);
+  const lay = useMemo(() => layoutArchitecture(architectureGraph(map, 1), 5), [map]);
   const path = useMemo(() => traceEdgesL1(map, traceId), [map, traceId]);
-  const [lay, setLay] = useState<ArchLayout | null>(null);
-
-  useEffect(() => {
-    let live = true;
-    runLayout(graph)
-      .then((l) => live && setLay(l))
-      .catch(() => live && setLay(null));
-    return () => {
-      live = false;
-    };
-  }, [graph]);
-
-  if (!lay) return <div className="mini-arch is-loading" aria-hidden="true" />;
   const s = WIDTH / lay.width;
   const current = step ? path.stepEdge.get(step) : undefined;
   const routes = [...lay.routes].sort((a, b) => Number(path.edges.has(a.id)) - Number(path.edges.has(b.id)) || Number(a.id === current) - Number(b.id === current));
@@ -81,7 +67,7 @@ export function MiniArch({ map, traceId, step, onOpen }: Props) {
             );
           })}
       </svg>
-      <span className="mini-arch-caption">Containers · numbers are steps</span>
+      <span className="mini-arch-caption">What runs · numbers are steps</span>
     </button>
   );
 }

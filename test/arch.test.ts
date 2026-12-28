@@ -1,15 +1,11 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { describe, it } from "node:test";
-import ElkBundled from "elkjs/lib/elk.bundled.js";
-import type { ELK as ElkInstance, ELKConstructorArguments } from "elkjs/lib/elk-api.js";
-import { architectureGraph, breadcrumb, edgeDetails, nodeDetails, resolveView, viewFor, type ArchLevel } from "../src/shared/arch.js";
-import { layoutArchitecture, type ArchLayout } from "../src/shared/arch-layout.js";
+import { architectureGraph, areasGraph, breadcrumb, viewerGraph, edgeDetails, nodeDetails, resolveView, viewFor, type ArchLevel } from "../src/shared/arch.js";
+import { layoutArchitecture, type ArchLayout } from "../src/shared/band-layout.js";
 import type { FlowMap } from "../src/shared/schema.js";
+import { bigMap } from "./big-map.js";
 import { sampleMap } from "./fixtures.js";
-
-// elk.bundled is CommonJS: at runtime the default import is the constructor.
-const ELK = ElkBundled as unknown as new (args?: ELKConstructorArguments) => ElkInstance;
 
 const ids = (m: FlowMap, level: ArchLevel, focus?: string) => architectureGraph(m, level, focus).nodes.map((n) => n.id);
 const edge = (m: FlowMap, level: ArchLevel, focus?: string) => Object.fromEntries(architectureGraph(m, level, focus).edges.map((e) => [e.id, e]));
@@ -86,8 +82,8 @@ describe("architecture levels", () => {
   });
 
   it("builds the breadcrumb", () => {
-    assert.deepEqual(breadcrumb(map, 3, "orders").map((c) => c.label), ["Context", "Containers", "Domains", "Orders & Payments"]);
-    assert.deepEqual(breadcrumb(map, 2, "api").map((c) => c.label), ["Context", "Containers", "API server"]);
+    assert.deepEqual(breadcrumb(map, 3, "orders").map((c) => c.label), ["Big picture", "What runs", "Business areas", "Orders & Payments"]);
+    assert.deepEqual(breadcrumb(map, 2, "api").map((c) => c.label), ["Big picture", "What runs", "API server"]);
   });
 
   it("lists what touches a box: edges, traces, processes and entry points", () => {
@@ -121,18 +117,18 @@ function crossings(l: ArchLayout): string[] {
   return out;
 }
 
-describe("architecture layout (ELK)", () => {
-  const elk = new ELK();
+describe("architecture layout", () => {
   const maps: Array<[string, FlowMap]> = [
     ["sample", sampleMap()],
     ["examples/shop", JSON.parse(readFileSync("examples/shop/.flow-diag/map.json", "utf8")) as FlowMap],
+    ["big map", bigMap()],
   ];
 
   for (const [name, map] of maps) {
-    for (const [lv, focus] of [[0], [1], [2], [2, "api"], [3, map.domains[0]!.id]] as Array<[ArchLevel, string?]>) {
-      it(`${name} L${lv}${focus ? ` (${focus})` : ""}: edges start and end on their boxes and never cut through another box`, async () => {
-        const g = architectureGraph(map, lv, focus);
-        const l = await layoutArchitecture(elk, g);
+    for (const [lv, focus] of [[0], [1], [2], [2, map.modules[0]!.container], [3, map.domains[0]!.id]] as Array<[ArchLevel, string?]>) {
+      for (const cols of [2, 5]) it(`${name}, ${cols} columns, L${lv}${focus ? ` (${focus})` : ""}: edges start and end on their boxes and never cut through another box`, async () => {
+        const g = viewerGraph(map, lv, focus);
+        const l = layoutArchitecture(g, cols);
         assert.equal(l.boxes.length, g.nodes.length);
         assert.equal(l.routes.length, g.edges.length);
         const box = new Map(l.boxes.map((b) => [b.id, b]));
@@ -153,14 +149,24 @@ describe("architecture layout (ELK)", () => {
     }
   }
 
-  it("keeps the tiers: callers above frontends above services above data stores", async () => {
-    const l = await layoutArchitecture(elk, architectureGraph(sampleMap(), 1));
+  it("keeps the rows: callers above apps above services above data", () => {
+    const l = layoutArchitecture(architectureGraph(sampleMap(), 1));
     const y = Object.fromEntries(l.boxes.map((b) => [b.id, b.y]));
     assert.ok(y["a:customer"]! < y["c:web"]! && y["c:web"]! < y["c:api"]! && y["c:api"]! < y["c:postgres"]!);
+    assert.deepEqual(l.bands.map((b) => b.label), ["People and callers", "Apps", "Services", "Background workers", "Data", "Outside services"]);
   });
 
-  it("is deterministic", async () => {
+  it("is deterministic", () => {
     const g = architectureGraph(sampleMap(), 2);
-    assert.deepEqual(await layoutArchitecture(elk, g), await layoutArchitecture(new ELK(), g));
+    assert.deepEqual(layoutArchitecture(g), layoutArchitecture(g));
+  });
+
+  it("business areas: every domain once, keeping its connections", () => {
+    const map = sampleMap();
+    const g = areasGraph(map);
+    assert.deepEqual(g.nodes.filter((n) => n.type === "domain").map((n) => n.ref).sort(), map.domains.map((d) => d.id).sort());
+    assert.ok(g.edges.some((e) => e.from === "d:orders" && e.to === "c:postgres" && e.traces.length === 2));
+    const names = new Set(g.nodes.map((n) => n.id));
+    assert.ok(g.edges.every((e) => names.has(e.from) && names.has(e.to)));
   });
 });

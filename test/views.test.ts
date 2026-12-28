@@ -3,7 +3,8 @@ import { readFileSync } from "node:fs";
 import { describe, it } from "node:test";
 import type { FlowMap } from "../src/shared/schema.js";
 import { businessStepsFor, sequenceLayout } from "../src/shared/sequence.js";
-import { happyPath, playPath, processesUsingTrace, swimlaneLayout } from "../src/shared/swimlane.js";
+import { failurePaths, happyPath, playPath, processesUsingTrace, swimlaneLayout, type SwimlaneLayout } from "../src/shared/swimlane.js";
+import { bigMap } from "./big-map.js";
 import { clone, sampleMap } from "./fixtures.js";
 
 const shop = JSON.parse(readFileSync(new URL("../examples/shop/.flow-diag/map.json", import.meta.url), "utf8")) as FlowMap;
@@ -82,6 +83,18 @@ describe("sequence layout", () => {
   });
 });
 
+/** Lines that pass through the inside of a box. */
+function throughBoxes(l: SwimlaneLayout): string[] {
+  const out: string[] = [];
+  for (const e of l.edges)
+    for (let i = 1; i < e.points.length; i++) {
+      const [a, b] = [e.points[i - 1]!, e.points[i]!];
+      for (const n of l.nodes)
+        if (Math.max(a.x, b.x) > n.x - n.w / 2 + 1 && Math.min(a.x, b.x) < n.x + n.w / 2 - 1 && Math.max(a.y, b.y) > n.y - n.h / 2 + 1 && Math.min(a.y, b.y) < n.y + n.h / 2 - 1) out.push(`${e.id} through ${n.id}`);
+    }
+  return out;
+}
+
 describe("swimlane layout", () => {
   const map = sampleMap();
 
@@ -93,19 +106,18 @@ describe("swimlane layout", () => {
     assert.equal(lane.done, "system");
     for (const n of l.nodes) {
       const ln = l.lanes.find((x) => x.id === n.lane)!;
-      assert.ok(n.y - n.h / 2 >= ln.y && n.y + n.h / 2 <= ln.y + ln.height, `${n.id} sits inside its lane`);
+      assert.ok(n.x - n.w / 2 >= ln.x && n.x + n.w / 2 <= ln.x + ln.width, `${n.id} sits inside its lane`);
     }
   });
 
-  it("happy path runs straight left to right; other branches go below", () => {
+  it("the happy path runs down the page; other branches go beside it", () => {
     const p = proc(map, "pay-for-order");
     const l = swimlaneLayout(map, p);
     assert.deepEqual(l.happyPath, ["start", "pay", "ok", "paid", "receipt", "done"]);
     assert.deepEqual(happyPath(p), l.happyPath);
     const at = Object.fromEntries(l.nodes.map((n) => [n.id, n]));
-    for (let i = 1; i < l.happyPath.length; i++) assert.ok(at[l.happyPath[i]!]!.x > at[l.happyPath[i - 1]!]!.x);
-    assert.equal(at.unpaid!.row, 1);
-    assert.equal(at.unpaid!.col, at.ok!.col + 1);
+    for (let i = 1; i < l.happyPath.length; i++) assert.ok(at[l.happyPath[i]!]!.y > at[l.happyPath[i - 1]!]!.y);
+    assert.equal(at.unpaid!.row, at.ok!.row + 1);
     const no = l.edges.find((e) => e.to === "unpaid")!;
     assert.equal(no.label, "No");
     assert.equal(no.happy, false);
@@ -122,7 +134,7 @@ describe("swimlane layout", () => {
         const l = swimlaneLayout(m, proc(m, id));
         for (let i = 0; i < l.nodes.length; i++) {
           const a = l.nodes[i]!;
-          assert.ok(a.x - a.w / 2 >= l.laneHeader && a.x + a.w / 2 <= l.width && a.y + a.h / 2 <= l.height, `${id}/${a.id} fits`);
+          assert.ok(a.x - a.w / 2 >= 0 && a.y - a.h / 2 >= l.headerHeight && a.x + a.w / 2 <= l.width && a.y + a.h / 2 <= l.height, `${id}/${a.id} fits`);
           for (let j = i + 1; j < l.nodes.length; j++) {
             const b = l.nodes[j]!;
             const apart = Math.abs(a.x - b.x) >= (a.w + b.w) / 2 || Math.abs(a.y - b.y) >= (a.h + b.h) / 2;
@@ -133,7 +145,7 @@ describe("swimlane layout", () => {
     }
   });
 
-  it("loops back underneath instead of through boxes", () => {
+  it("loops back around the boxes, never through them", () => {
     const m = clone(map);
     const p = proc(m, "pay-for-order");
     p.nodes.find((n) => n.id === "unpaid")!.type = "step";
@@ -141,9 +153,39 @@ describe("swimlane layout", () => {
     const l = swimlaneLayout(m, p);
     const back = l.edges.find((e) => e.from === "unpaid" && e.to === "pay")!;
     assert.ok(back.back);
-    const lowest = Math.max(...l.nodes.map((n) => n.y + n.h / 2));
-    assert.ok(back.points.some((pt) => pt.y > lowest));
-    assert.ok(l.height >= Math.max(...back.points.map((pt) => pt.y)));
+    assert.deepEqual(throughBoxes(l), []);
+  });
+
+  it("no line crosses a box and no text is cut, in any example", () => {
+    for (const m of [map, shop, bigMap()]) {
+      for (const p of m.processes) {
+        const l = swimlaneLayout(m, p);
+        assert.deepEqual(throughBoxes(l), [], p.id);
+        for (const n of l.nodes) {
+          assert.equal(n.lines.join(" ").replace(/\s+/g, ""), n.label.replace(/\s+/g, ""));
+          assert.ok(n.lines.length * 18 <= n.h, `${p.id}/${n.id} is tall enough for its text`);
+        }
+      }
+    }
+  });
+
+  it("folds the ways that only fail, and opens them one step at a time", () => {
+    const p = proc(map, "pay-for-order");
+    assert.deepEqual([...failurePaths(p)], [["ok", ["unpaid"]]]);
+    const folded = swimlaneLayout(map, p, { open: new Set() });
+    assert.ok(!folded.nodes.some((n) => n.id === "unpaid"));
+    assert.deepEqual(folded.folds.map((f) => [f.from, f.count, f.open]), [["ok", 1, false]]);
+    const open = swimlaneLayout(map, p, { open: new Set(["ok"]) });
+    assert.ok(open.nodes.some((n) => n.id === "unpaid"));
+    assert.equal(open.folds[0]!.open, true);
+  });
+
+  it("never folds a branch that recovers", () => {
+    const m = clone(map);
+    const p = proc(m, "pay-for-order");
+    p.nodes.find((n) => n.id === "unpaid")!.type = "step";
+    p.nodes.find((n) => n.id === "unpaid")!.next = ["pay"];
+    assert.equal(failurePaths(p).size, 0);
   });
 
   it("plays the happy path, or the picked branch", () => {

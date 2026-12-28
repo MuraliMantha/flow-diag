@@ -4,13 +4,13 @@
  * the current theme's colours inlined (no CSS, no fonts to fetch).
  */
 import type { ArchGraph, ArchLevel } from "../../src/shared/arch";
-import type { ArchLayout } from "../../src/shared/arch-layout";
+import { BAND, layoutArchitecture, type ArchLayout } from "../../src/shared/band-layout";
 import { architectureMarkdown, architectureMermaid, processMermaid, traceMermaid } from "../../src/shared/mermaid";
 import type { FlowMap, Process, Trace } from "../../src/shared/schema";
 import { sequenceLayout } from "../../src/shared/sequence";
-import { swimlaneLayout } from "../../src/shared/swimlane";
+import { LANE, nodePath, swimlaneLayout } from "../../src/shared/swimlane";
 import { edgeFamily, tone } from "./arch/ArchitectureView";
-import { layout as runLayout } from "./arch/elk";
+import { wrapText } from "../../src/shared/grid-route";
 
 export type ExportTarget =
   | { view: "architecture"; graph: ArchGraph; title: string }
@@ -61,24 +61,6 @@ const fit = (s: string, px: number, per = 6.8) => {
   return s.length > max ? `${s.slice(0, max - 1)}…` : s;
 };
 
-/** Word-wrap into at most `lines` lines of `chars` characters. */
-function wrap(s: string, chars: number, lines: number): string[] {
-  const out: string[] = [];
-  let cur = "";
-  for (const w of s.split(/\s+/)) {
-    if ((cur ? `${cur} ${w}` : w).length > chars && cur) {
-      out.push(cur);
-      cur = w;
-    } else cur = cur ? `${cur} ${w}` : w;
-  }
-  if (cur) out.push(cur);
-  if (out.length > lines) {
-    out.length = lines;
-    out[lines - 1] = `${out[lines - 1]!.slice(0, chars - 1)}…`;
-  }
-  return out;
-}
-
 function archSvg(lay: ArchLayout, title: string): string {
   const c = palette();
   const pad = 24;
@@ -87,6 +69,9 @@ function archSvg(lay: ArchLayout, title: string): string {
   const defs = fams.map((f) => marker(`a-${f}`, c.fam(f))).join("");
   const parts: string[] = [`<text x="${pad}" y="26" font-size="15" font-weight="700" fill="${c.text}">${esc(title)}</text>`];
   parts.push(`<g transform="translate(${pad}, ${top})">`);
+  for (const b of lay.bands) {
+    wrapText(b.label, 13).forEach((line, i) => parts.push(`<text x="0" y="${b.y + 18 + i * 15}" font-size="12" font-weight="650" fill="${c.text3}">${esc(line)}</text>`));
+  }
   for (const b of lay.boxes.filter((x) => x.node.group)) {
     const t = c.tone(tone(b.node));
     parts.push(`<rect x="${b.x}" y="${b.y}" width="${b.w}" height="${b.h}" rx="12" fill="${t}" fill-opacity="0.05" stroke="${t}" stroke-opacity="0.6" stroke-dasharray="6 5"/>`);
@@ -106,8 +91,10 @@ function archSvg(lay: ArchLayout, title: string): string {
       `<rect x="${b.x}" y="${b.y}" width="${b.w}" height="${b.h}" rx="${actor ? b.h / 2 : 8}" fill="${c.surface}" stroke="${actor ? t : c.border}"${n.external ? ' stroke-dasharray="5 3"' : ""}/>`,
     );
     if (!actor) parts.push(`<rect x="${b.x}" y="${b.y}" width="4" height="${b.h}" rx="2" fill="${t}"/>`);
-    parts.push(`<text x="${b.x + 16}" y="${b.y + (n.sub ? 25 : 34)}" font-size="13" font-weight="650" fill="${c.text}">${esc(fit(n.name, b.w - 28, 7.4))}</text>`);
-    if (n.sub) parts.push(`<text x="${b.x + 16}" y="${b.y + 42}" font-size="11" ${MONO} fill="${c.text3}">${esc(fit(n.sub, b.w - 28, 6.6))}</text>`);
+    const lines = wrapText(n.name, BAND.nameChars + 4);
+    const first = b.y + (b.h - lines.length * 17 - (n.sub ? 16 : 0)) / 2 + 13;
+    lines.forEach((line, i) => parts.push(`<text x="${b.x + 16}" y="${first + i * 17}" font-size="13" font-weight="650" fill="${c.text}">${esc(line)}</text>`));
+    if (n.sub) parts.push(`<text x="${b.x + 16}" y="${first + lines.length * 17}" font-size="11" ${MONO} fill="${c.text3}">${esc(fit(n.sub, b.w - 28, 6.6))}</text>`);
   }
   parts.push("</g>");
   return frame(lay.width + pad * 2, lay.height + top + pad, c.bg, parts.join("\n"), defs);
@@ -126,7 +113,7 @@ function traceSvg(map: FlowMap, trace: Trace): string {
   for (const pt of lay.participants) p.push(`<line x1="${pt.x}" y1="58" x2="${pt.x}" y2="${lay.height - 30}" stroke="${c.border}" stroke-dasharray="4 5"/>`);
   for (const f of lay.frames) {
     p.push(`<rect x="${f.x0}" y="${f.y0}" width="${f.x1 - f.x0}" height="${f.y1 - f.y0}" rx="6" fill="none" stroke="${c.fam("async")}" stroke-opacity="0.7"/>`);
-    p.push(`<text x="${f.x0 + 8}" y="${f.y0 + 14}" font-size="11" font-weight="650" fill="${c.fam("async")}">${esc(fit(`only when ${f.label}`, f.x1 - f.x0 - 16))}</text>`);
+    p.push(`<text x="${f.x0 + 8}" y="${f.y0 + 14}" font-size="11" font-weight="650" fill="${c.fam("async")}">${f.lines.map((l, i) => `<tspan x="${f.x0 + 8}" dy="${i ? 15 : 0}">${esc(l)}</tspan>`).join("")}</text>`);
   }
   for (const r of lay.rows) {
     if (r.type === "break") {
@@ -138,22 +125,23 @@ function traceSvg(map: FlowMap, trace: Trace): string {
     if (r.type === "return") {
       const left = Math.min(r.x1, r.x2);
       p.push(`<line x1="${r.x1}" y1="${r.y}" x2="${r.x2}" y2="${r.y}" stroke="${c.text3}" stroke-dasharray="4 4" marker-end="url(#s-ret)"/>`);
-      p.push(`<text x="${left + Math.abs(r.x2 - r.x1) / 2}" y="${r.y - 6}" font-size="11" font-style="italic" text-anchor="middle" fill="${c.text3}">${esc(fit(r.label, Math.abs(r.x2 - r.x1) - 16))}</text>`);
+      r.lines.forEach((l, i) => p.push(`<text x="${left + Math.abs(r.x2 - r.x1) / 2}" y="${r.y - 6 - (r.lines.length - 1 - i) * 15}" font-size="11" font-style="italic" text-anchor="middle" fill="${c.text3}">${esc(l)}</text>`));
       continue;
     }
     const f = edgeFamily(r.kind);
     const dash = r.likely ? ' stroke-dasharray="2 4" stroke-linecap="round"' : r.async ? ' stroke-dasharray="7 5"' : "";
     const col = f === "call" ? c.text2 : c.fam(f);
-    const label = `${r.n}. ${trace.steps[r.n - 1]!.label}${r.likely ? " (likely)" : ""}`;
     if (r.self) {
       const y0 = r.y - 30;
       p.push(`<path d="M ${r.x1} ${y0} H ${r.x1 + 40} V ${r.y} H ${r.x1 + 3}" fill="none" stroke="${col}" stroke-width="1.75"${dash} marker-end="url(#s-${f})"/>`);
-      p.push(`<text x="${r.x1 + 48}" y="${y0 + 18}" font-size="12" ${MONO} fill="${c.text}">${esc(fit(label, lay.colWidth / 2))}</text>`);
+      r.lines.forEach((line, i) => p.push(`<text x="${r.x1 + 48}" y="${y0 + 14 + i * 15}" font-size="12" ${MONO} fill="${c.text}">${esc(i ? line : `${r.n}. ${line}`)}</text>`));
     } else {
       const left = Math.min(r.x1, r.x2);
       const span = Math.abs(r.x2 - r.x1);
       p.push(`<line x1="${r.x1}" y1="${r.y}" x2="${r.x2}" y2="${r.y}" stroke="${col}" stroke-width="1.75"${dash} marker-end="url(#s-${f})"/>`);
-      p.push(`<text x="${left + span / 2}" y="${r.y - 8}" font-size="12" ${MONO} text-anchor="middle" fill="${c.text}">${esc(fit(label, span - 12, 7.2))}</text>`);
+      r.lines.forEach((line, i) =>
+        p.push(`<text x="${left + span / 2}" y="${r.y - 8 - (r.lines.length - 1 - i) * 15}" font-size="12" ${MONO} text-anchor="middle" fill="${c.text}">${esc(`${i ? "" : `${r.n}. `}${line}${r.likely && i === r.lines.length - 1 ? " (likely)" : ""}`)}</text>`),
+      );
     }
   }
   const w = lay.colWidth - 24;
@@ -179,30 +167,23 @@ function processSvg(map: FlowMap, process: Process): string {
     `<g transform="translate(0, ${top})">`,
   ];
   lay.lanes.forEach((l, i) => {
-    p.push(`<rect x="0" y="${l.y}" width="${lay.width}" height="${l.height}" fill="${i % 2 ? c.surface2 : c.surface}" stroke="${c.border}" stroke-opacity="0.6"/>`);
-    p.push(`<line x1="${lay.laneHeader}" y1="${l.y}" x2="${lay.laneHeader}" y2="${l.y + l.height}" stroke="${c.border}" stroke-opacity="0.6"/>`);
-    p.push(`<text x="14" y="${l.y + l.height / 2 + 4}" font-size="13" font-weight="650" fill="${c.text2}">${esc(fit(l.name, lay.laneHeader - 20, 7.2))}</text>`);
+    p.push(`<rect x="${l.x}" y="0" width="${l.width}" height="${lay.height}" fill="${i % 2 ? c.surface2 : c.surface}" stroke="${c.border}" stroke-opacity="0.6"/>`);
+    p.push(`<text x="${l.x + l.width / 2}" y="${lay.headerHeight / 2 + 4}" font-size="13" font-weight="650" text-anchor="middle" fill="${c.text2}">${esc(fit(l.name, l.width - 20, 7.2))}</text>`);
   });
+  p.push(`<line x1="0" y1="${lay.headerHeight}" x2="${lay.width}" y2="${lay.headerHeight}" stroke="${c.border}"/>`);
   for (const e of lay.edges) {
     p.push(`<polyline points="${e.points.map((q) => `${q.x},${q.y}`).join(" ")}" fill="none" stroke="${e.happy ? c.text2 : c.edge}" stroke-width="${e.happy ? 2 : 1.5}"${e.back ? ' stroke-dasharray="5 4"' : ""} marker-end="url(#p-arrow)"/>`);
-    if (e.label && e.labelAt) {
-      p.push(`<rect x="${e.labelAt.x - 4}" y="${e.labelAt.y - 12}" width="${e.label.length * 6.6 + 12}" height="17" rx="8" fill="${c.surface}" stroke="${c.border}"/>`);
-      p.push(`<text x="${e.labelAt.x + 2}" y="${e.labelAt.y + 1}" font-size="11" font-weight="650" fill="${c.text2}">${esc(e.label)}</text>`);
-    }
+  }
+  for (const { tag } of lay.edges) {
+    if (!tag) continue;
+    p.push(`<rect x="${tag.x - tag.w / 2}" y="${tag.y - tag.h / 2}" width="${tag.w}" height="${tag.h}" rx="9" fill="${c.surface}" stroke="${c.border}"/>`);
+    tag.lines.forEach((line, i) => p.push(`<text x="${tag.x}" y="${tag.y - tag.h / 2 + 14 + i * LANE.tagLine}" font-size="11" font-weight="650" text-anchor="middle" fill="${c.text2}">${esc(line)}</text>`));
   }
   for (const n of lay.nodes) {
-    const { x, y, w, h } = n;
     const stroke = n.type === "start" || n.type === "end" ? c.ok : n.type === "decision" ? c.fam("async") : n.type === "failure" ? c.danger : c.border;
-    if (n.type === "start" || n.type === "end") {
-      p.push(`<circle cx="${x}" cy="${y}" r="${w / 2}" fill="${c.surface}" stroke="${stroke}" stroke-width="${n.type === "end" ? 4 : 1.5}"/>`);
-      if (n.type === "end") p.push(`<circle cx="${x}" cy="${y}" r="${w / 2 - 6}" fill="${c.ok}"/>`);
-      wrap(n.label, 24, 2).forEach((line, i) => p.push(`<text x="${x}" y="${y + h / 2 + 16 + i * 15}" font-size="12" text-anchor="middle" fill="${c.text2}">${esc(line)}</text>`));
-      continue;
-    }
-    if (n.type === "decision") p.push(`<polygon points="${x},${y - h / 2} ${x + w / 2},${y} ${x},${y + h / 2} ${x - w / 2},${y}" fill="${c.surface}" stroke="${stroke}" stroke-width="1.5"/>`);
-    else p.push(`<rect x="${x - w / 2}" y="${y - h / 2}" width="${w}" height="${h}" rx="${n.type === "wait" ? h / 2 : 10}" fill="${c.surface}" stroke="${stroke}" stroke-width="${n.type === "failure" ? 2 : 1.5}"${n.type === "wait" ? ' stroke-dasharray="5 4"' : ""}/>`);
-    const lines = wrap(n.label, n.type === "decision" ? 16 : 22, n.type === "decision" ? 2 : 3);
-    lines.forEach((line, i) => p.push(`<text x="${x}" y="${y + 4 + (i - (lines.length - 1) / 2) * 15}" font-size="12" font-weight="550" text-anchor="middle" fill="${c.text}">${esc(line)}</text>`));
+    const dash = n.type === "wait" ? ' stroke-dasharray="5 4"' : "";
+    p.push(`<path d="${nodePath(n)}" fill="${c.surface}" stroke="${stroke}" stroke-width="${n.type === "end" ? 3 : n.type === "failure" ? 2 : 1.5}"${dash}/>`);
+    n.lines.forEach((line, i) => p.push(`<text x="${n.x}" y="${n.y + 4.5 + (i - (n.lines.length - 1) / 2) * LANE.line}" font-size="13" font-weight="550" text-anchor="middle" fill="${c.text}">${esc(line)}</text>`));
   }
   p.push("</g>");
   return frame(lay.width, lay.height + top, c.bg, p.join("\n"), marker("p-arrow", c.text2));
@@ -211,7 +192,7 @@ function processSvg(map: FlowMap, process: Process): string {
 export async function exportSvg(map: FlowMap, target: ExportTarget): Promise<{ svg: string; name: string }> {
   if (target.view === "trace") return { svg: traceSvg(map, target.trace), name: `trace-${target.trace.id}` };
   if (target.view === "process") return { svg: processSvg(map, target.process), name: `process-${target.process.id}` };
-  const lay = await runLayout(target.graph);
+  const lay = layoutArchitecture(target.graph);
   return { svg: archSvg(lay, target.title), name: `architecture-L${target.graph.level}${target.graph.focus ? `-${target.graph.focus}` : ""}` };
 }
 

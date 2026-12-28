@@ -3,9 +3,9 @@ import path from "node:path";
 import { parseArgs } from "node:util";
 import { migrationLosses } from "./shared/migrate.js";
 import { validateMap as validateMapV1 } from "./shared/schema-v1.js";
-import { mapPath, parseMap, readMap, registerProject, resolveProjectRoot, serialiseMap } from "./store.js";
+import { mapPath, parseMap, readMap, registerProject, resolveProjectRoot, serialiseMap, writeMap } from "./store.js";
 import { PRODUCT, VERSION } from "./version.js";
-import { buildViewerLink, openBrowser, probe, resolvePort, sendFocus, viewerUrl } from "./viewer.js";
+import { buildViewerLink, findPort, openBrowser, probe, resolvePort, sendFocus, viewerUrl } from "./viewer.js";
 
 const HELP = `${PRODUCT} ${VERSION}
 See how your app works: architecture, business processes and code traces, linked.
@@ -20,9 +20,28 @@ Usage
   ${PRODUCT} export [file]         Write .flow-diag/export/ARCHITECTURE.md (Mermaid diagrams)
   ${PRODUCT} export --format mermaid [--view architecture|trace|process] [--id <id>] [--level 0-2]
                                    Print one Mermaid diagram
+  ${PRODUCT} export --format checklist [--id <journey>]
+                                   Print a test checklist: every way through a journey
+
+Keep the map true
+  ${PRODUCT} refresh [--yes]       Repair links to code that moved (shows them first)
+  ${PRODUCT} check [--ci]          Is the map valid, and do its links work? --ci fails when not
+  ${PRODUCT} doctor                Check the set-up and say how to fix each problem
+
+Ask the map
+  ${PRODUCT} impact [files...]     Which journeys your uncommitted changes affect
+      --base <rev> | --commit <rev> | --since-map   Compare with something else
+      --format text|markdown|json, --brief
+  ${PRODUCT} explain <words>       A topic, file or endpoint, in plain words
+
+Set up (shows what it will write, then asks)
+  ${PRODUCT} setup [--file CLAUDE.md|AGENTS.md] [--yes]   Tell your agent about the map
+  ${PRODUCT} setup --git-hook [--yes]                     Show affected journeys after each commit
+
+The commands above take --project <dir> (default: the current project).
 
 Options (serve)
-  --port <n>        Port to listen on (default 4319, or FLOW_DIAG_PORT)
+  --port <n>        Port to listen on (default 4319, or the next free one)
   --project <dir>   Project to show (default: current directory, if it has a map)
   --no-open         Do not open a browser
   --quiet           Only print errors
@@ -48,7 +67,7 @@ async function serve(argv: string[]): Promise<void> {
     },
     strict: true,
   });
-  const port = resolvePort(values.port);
+  let port = resolvePort(values.port);
   const say = values.quiet ? () => {} : (m: string) => process.stdout.write(`${m}\n`);
 
   // Register the project we were started in, if it has a map.
@@ -62,6 +81,8 @@ async function serve(argv: string[]): Promise<void> {
     fail(`no map at ${mapPath(projectDir)}. Ask your agent to create one (see README).`);
   }
 
+  // A port named on the command line is used or refused; otherwise the next free one will do.
+  if (!values.port) port = (await findPort(port).catch((e: Error) => fail(e.message))).port;
   const existing = await probe(port);
   if (existing.state === "taken") fail(`port ${port} is in use by another program. Use --port.`);
   if (existing.state === "running") {
@@ -195,7 +216,16 @@ async function exportCmd(argv: string[]): Promise<void> {
 `);
     return;
   }
-  if (values.format !== "mermaid") fail("--format must be markdown or mermaid");
+  if (values.format === "checklist") {
+    const { mapChecklist } = await import("./shared/checklist.js");
+    try {
+      process.stdout.write(mapChecklist(map, values.id));
+    } catch (err) {
+      fail((err as Error).message);
+    }
+    return;
+  }
+  if (values.format !== "mermaid") fail("--format must be markdown, mermaid or checklist");
   const view = (values.view ?? "architecture") as "architecture" | "trace" | "process";
   if (!["architecture", "trace", "process"].includes(view)) fail("--view must be architecture, trace or process");
   try {
@@ -204,6 +234,137 @@ async function exportCmd(argv: string[]): Promise<void> {
   } catch (err) {
     fail((err as Error).message);
   }
+}
+
+/** --project, else the nearest folder above this one that has a map. */
+async function projectRoot(dir?: string): Promise<string> {
+  if (dir) return resolveProjectRoot(path.resolve(dir));
+  if (process.env.FLOW_DIAG_PROJECT_DIR || process.env.CLAUDE_PROJECT_DIR) return resolveProjectRoot();
+  for (let d = process.cwd(); ; d = path.dirname(d)) {
+    if (await fs.stat(mapPath(d)).catch(() => null)) return d;
+    if (path.dirname(d) === d) return process.cwd();
+  }
+}
+
+/** The project's map, or a readable stop. */
+async function openProject(dir?: string) {
+  const root = await projectRoot(dir);
+  const got = await readMap(root);
+  if (got.status === "missing") fail(`no map at ${got.file}. Run /flow-diag:map in Claude Code, or ask your agent to map the project.`);
+  if (got.status === "invalid") fail(`the map is invalid. Run '${PRODUCT} validate' for the list.`);
+  return { root, map: got.map, modifiedAt: got.modifiedAt };
+}
+
+async function confirm(question: string, yes: boolean | undefined): Promise<boolean> {
+  if (yes) return true;
+  if (!process.stdin.isTTY) {
+    process.stdout.write("Nothing was changed. Add --yes to do it.\n");
+    return false;
+  }
+  const { createInterface } = await import("node:readline/promises");
+  const rl = createInterface({ input: process.stdin, output: process.stdout });
+  const answer = await rl.question(`${question} [y/N] `);
+  rl.close();
+  const ok = /^y(es)?$/i.test(answer.trim());
+  if (!ok) process.stdout.write("Nothing was changed.\n");
+  return ok;
+}
+
+const say = (s: string) => process.stdout.write(`${s}\n`);
+
+async function refresh(argv: string[]): Promise<void> {
+  const { values } = parseArgs({ args: argv, strict: true, options: { project: { type: "string" }, yes: { type: "boolean" } } });
+  const { root, map, modifiedAt } = await openProject(values.project);
+  const { planRepair } = await import("./refs.js");
+  const { changesSinceMap, stampSave } = await import("./changes.js");
+  const { impactHeadline } = await import("./shared/impact.js");
+  const plan = await planRepair(root, map);
+  for (const m of plan.moves) say(`  ${m.where}\n    ${m.from}  ->  ${m.to}   (${m.why})`);
+  if (plan.review.length) say(`\nNeed a look (${plan.review.length}), left as they are:\n${plan.review.slice(0, 40).map((s) => `  ${s.where}: ${s.ref}: ${s.problem}`).join("\n")}${plan.review.length > 40 ? `\n  ...and ${plan.review.length - 40} more` : ""}`);
+  if (!plan.moves.length) say(plan.review.length ? "\nNo link can be moved with certainty." : "All links to the code work.");
+  else if (await confirm(`\nMove ${plan.moves.length} link${plan.moves.length === 1 ? "" : "s"}?`, values.yes)) {
+    const now = await readMap(root);
+    if (now.status !== "ok" || now.modifiedAt !== modifiedAt) fail("the map was changed by someone else in the meantime. Run refresh again.");
+    const saved = await writeMap(root, await stampSave(root, map, plan.map), `${PRODUCT} ${VERSION} refresh`);
+    if (!saved.ok) fail(`not saved:\n${saved.errors.join("\n")}`);
+    say(`Moved ${plan.moves.length} link${plan.moves.length === 1 ? "" : "s"}.`);
+  }
+  const c = await changesSinceMap(root, map);
+  if (!c.tracked) say(c.why!);
+  else if (c.impact.traces.some((t) => t.reach === "lines")) say(`\nCode changed since this map. ${impactHeadline(c.impact)}\nRun /flow-diag:refresh in Claude Code to have those re-read.`);
+}
+
+async function check(argv: string[]): Promise<void> {
+  const { values } = parseArgs({ args: argv, strict: true, options: { project: { type: "string" }, ci: { type: "boolean" }, strict: { type: "boolean" } } });
+  const { root, map } = await openProject(values.project);
+  const { checkRefs } = await import("./refs.js");
+  const { changesSinceMap } = await import("./changes.js");
+  const { impactHeadline } = await import("./shared/impact.js");
+  const [refs, c] = await Promise.all([checkRefs(root, map), changesSinceMap(root, map)]);
+  say(`The map is valid. ${refs.stale.length ? `${refs.stale.length} of ${refs.checked} links to the code are out of date.` : `All ${refs.checked} links to the code work.`}`);
+  for (const s of refs.stale.slice(0, 20)) say(`  ${s.where}: ${s.ref}: ${s.problem}${s.suggestion ? ` (try ${s.suggestion})` : ""}`);
+  if (refs.stale.length > 20) say(`  ...and ${refs.stale.length - 20} more`);
+  const review = c.impact.traces.filter((t) => t.reach === "lines").length;
+  say(c.tracked ? (review ? `Code changed since this map. ${impactHeadline(c.impact)}` : "No journey's code changed since this map.") : c.why!);
+  if (refs.stale.length) say(`To fix: run '${PRODUCT} refresh'.`);
+  if (values.ci && (refs.stale.length || (values.strict && review))) process.exit(1);
+}
+
+async function impact(argv: string[]): Promise<void> {
+  const { values, positionals } = parseArgs({
+    args: argv,
+    allowPositionals: true,
+    strict: true,
+    options: { project: { type: "string" }, base: { type: "string" }, commit: { type: "string" }, "since-map": { type: "boolean" }, format: { type: "string", default: "text" }, brief: { type: "boolean" } },
+  });
+  if (!["text", "markdown", "json"].includes(values.format)) fail("--format must be text, markdown or json");
+  const { root, map } = await openProject(values.project);
+  const { changesFor, changesSinceMap } = await import("./changes.js");
+  const { impactHeadline, impactMarkdown, impactText } = await import("./shared/impact.js");
+  // Paths are typed from where you are, not from the project root.
+  const files = positionals.map((f) => path.resolve(f));
+  const c = values["since-map"] ? await changesSinceMap(root, map) : await changesFor(root, map, { base: values.base, commit: values.commit, files }).catch((e: Error) => fail(e.message));
+  if (!c.tracked) fail(c.why!);
+  if (values.format === "json") say(JSON.stringify(c.impact, null, 2));
+  else if (values.format === "markdown") process.stdout.write(impactMarkdown(c.impact));
+  else if (values.brief) {
+    const direct = c.impact.journeys.filter((j) => j.reach === "lines");
+    say(`${PRODUCT}: ${impactHeadline(c.impact)}`);
+    for (const j of direct.slice(0, 5)) say(`  - ${j.name}`);
+    if (direct.length > 5) say(`  - ...and ${direct.length - 5} more`);
+  } else say(impactText(c.impact));
+}
+
+async function explainCmd(argv: string[]): Promise<void> {
+  const { values, positionals } = parseArgs({ args: argv, allowPositionals: true, strict: true, options: { project: { type: "string" } } });
+  if (!positionals.length) fail(`usage: ${PRODUCT} explain <topic, file or endpoint>`);
+  const { map } = await openProject(values.project);
+  const { explain, explainText } = await import("./shared/explain.js");
+  say(explainText(map, explain(map, positionals.join(" "))));
+}
+
+async function doctorCmd(argv: string[]): Promise<void> {
+  const { values } = parseArgs({ args: argv, strict: true, options: { project: { type: "string" } } });
+  const { doctor } = await import("./doctor.js");
+  const checks = await doctor(await projectRoot(values.project), resolvePort());
+  for (const c of checks) say(`${{ ok: "  ok ", warn: "  !  ", bad: "  X  " }[c.state]} ${c.text}${c.fix ? `\n        To fix: ${c.fix}` : ""}`);
+  if (checks.some((c) => c.state === "bad")) process.exit(1);
+}
+
+async function setup(argv: string[]): Promise<void> {
+  const { values } = parseArgs({ args: argv, strict: true, options: { project: { type: "string" }, file: { type: "string" }, "git-hook": { type: "boolean" }, yes: { type: "boolean" } } });
+  const { AGENT_TEXT, planAgentText, planHook, writePlan } = await import("./setup.js");
+  const root = await projectRoot(values.project);
+  const hook = values["git-hook"];
+  const plan = await (hook ? planHook(root) : planAgentText(root, values.file)).catch((e: Error) => fail(e.message));
+  if (plan.before === plan.after) {
+    say(`${plan.file} is already set up.`);
+    return;
+  }
+  say(`This will be ${plan.before ? "added to" : "written to the new file"} ${plan.file}:\n\n${hook ? plan.after : AGENT_TEXT}\n`);
+  if (!(await confirm("Write it?", values.yes))) return;
+  await writePlan(plan, hook);
+  say(`Done. ${hook ? "To undo, delete that file." : "To undo, remove that section."}`);
 }
 
 async function main(): Promise<void> {
@@ -226,6 +387,12 @@ async function main(): Promise<void> {
   if (first === "migrate") return migrate(rest);
   if (first === "diff") return diff(rest);
   if (first === "export") return exportCmd(rest);
+  if (first === "refresh") return refresh(rest);
+  if (first === "check") return check(rest);
+  if (first === "impact") return impact(rest);
+  if (first === "explain") return explainCmd(rest);
+  if (first === "doctor") return doctorCmd(rest);
+  if (first === "setup") return setup(rest);
   if (first === "serve") return serve(rest);
   if (first === undefined || first.startsWith("-")) return serve(argv);
   fail(`unknown command '${first}'. Run '${PRODUCT} --help'.`);

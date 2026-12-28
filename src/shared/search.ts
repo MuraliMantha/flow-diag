@@ -11,13 +11,13 @@ export type SearchType = "process" | "trace" | "entry" | "container" | "domain" 
 export const SEARCH_TYPES: readonly SearchType[] = ["process", "trace", "entry", "container", "domain", "module", "actor"];
 
 export const SEARCH_TYPE_NAMES: Record<SearchType, string> = {
-  process: "Processes",
-  trace: "Traces",
+  process: "Journeys",
+  trace: "In code",
   entry: "Entry points",
-  container: "Containers",
-  domain: "Domains",
-  module: "Modules",
-  actor: "Actors",
+  container: "What runs",
+  domain: "Business areas",
+  module: "Code modules",
+  actor: "People and callers",
 };
 
 /** Where a result goes when chosen. */

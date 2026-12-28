@@ -1,14 +1,14 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { architectureGraph, breadcrumb, traceEdgesL1, viewFor, type ArchLevel } from "../../src/shared/arch";
+import { breadcrumb, traceEdgesL1, viewerGraph, viewFor, type ArchLevel } from "../../src/shared/arch";
 import { archMarks, diffCounts, diffIsEmpty, diffMaps, formatDiff, withRemoved } from "../../src/shared/diff";
 import { inventoryRows, type EntryStatus } from "../../src/shared/inventory";
 import type { SearchTarget } from "../../src/shared/search";
 import type { FlowMap as MapV2 } from "../../src/shared/schema";
 import { businessStepsFor } from "../../src/shared/sequence";
-import { playPath, processesUsingTrace } from "../../src/shared/swimlane";
-import { api, useEventStream, type FocusEvent, type MapResponse, type ProjectSummary, type RefReport } from "./api";
+import { failurePaths, playPath, processesUsingTrace } from "../../src/shared/swimlane";
+import { api, type CodeChanges, useEventStream, type FocusEvent, type MapResponse, type ProjectSummary, type RefReport } from "./api";
 import { ArchInspector } from "./arch/ArchInspector";
-import { ArchitectureView } from "./arch/ArchitectureView";
+import { ArchitectureView, Crumbs } from "./arch/ArchitectureView";
 import { ArchNav } from "./arch/ArchNav";
 import { AreaNav } from "./components/AreaNav";
 import { EmptyState, GetStarted } from "./components/EmptyState";
@@ -17,7 +17,13 @@ import { InvalidMap } from "./components/InvalidMap";
 import { ThemeToggle } from "./components/ThemeToggle";
 import { GlobalSearch } from "./components/GlobalSearch";
 import { InventoryView } from "./inventory/InventoryView";
-import { LogoMark, NextIcon, PauseIcon, PlayIcon, PrevIcon } from "./components/Icons";
+import { ProjectId } from "./components/CodeRef";
+import { HelpDialog } from "./components/HelpDialog";
+import { ExpandIcon, HelpIcon, LogoMark, NextIcon, PauseIcon, PlayIcon, PrevIcon } from "./components/Icons";
+import { markTourSeen, Tour, tourSeen, type TourStep } from "./components/Tour";
+import { Workspace } from "./components/Workspace";
+import { HomeView } from "./home/HomeView";
+import { keyJourneys } from "../../src/shared/home";
 import { ProcessInspector } from "./process/ProcessInspector";
 import { ProcessView } from "./process/ProcessView";
 import { TraceInspector } from "./trace/TraceInspector";
@@ -26,7 +32,7 @@ import { isTypingTarget, timeAgo } from "./util";
 
 const STEP_MS = 1600;
 
-type Tab = "architecture" | "traces" | "processes" | "inventory";
+type Tab = "home" | "architecture" | "traces" | "processes" | "inventory";
 
 interface InventoryIntent {
   query: string;
@@ -89,7 +95,9 @@ function readUrl(): { projectId: string | null; tab: Tab; arch: ArchState; tr: T
         ? "processes"
         : view === "inventory"
           ? "inventory"
-          : "architecture";
+          : view === "architecture" || ["level", "focus", "sel", "edge", "trace"].some((k) => p.has(k))
+            ? "architecture"
+            : "home";
   return {
     projectId,
     tab,
@@ -130,11 +138,34 @@ export function App() {
   const searchRef = useRef<HTMLInputElement>(null);
   const globalSearchRef = useRef<HTMLInputElement>(null);
   const [inv, setInv] = useState<InventoryIntent>(initial.current.inv);
+  const [refsRun, setRefsRun] = useState(0);
+  const [changes, setChanges] = useState<{ projectId: string; report: CodeChanges } | null>(null);
   const [refs, setRefs] = useState<{ projectId: string; report: RefReport | null; error: string | null } | null>(null);
   const [compare, setCompare] = useState<{ label: string; before: MapV2 } | null>(null);
   const [compareNote, setCompareNote] = useState<string | null>(null);
   const [diffOpen, setDiffOpen] = useState(false);
   const fileRef = useRef<HTMLInputElement>(null);
+  /** Only the diagram: no top bar, no panels. */
+  const [only, setOnly] = useState(false);
+  const [help, setHelp] = useState(false);
+  const [tourAt, setTourAt] = useState<number | null>(null);
+  const [openRight, setOpenRight] = useState(0);
+  const [showFailures, setShowFailures] = useState(() => {
+    try {
+      return localStorage.getItem("flow-diag:failures") === "show";
+    } catch {
+      return false;
+    }
+  });
+  const toggleFailures = () =>
+    setShowFailures((f) => {
+      try {
+        localStorage.setItem("flow-diag:failures", f ? "fold" : "show");
+      } catch {
+        /* storage off */
+      }
+      return !f;
+    });
   /** A focus request that arrived before its project's map was loaded. */
   const pendingFocus = useRef<FocusEvent | null>(initial.current.pending);
 
@@ -227,6 +258,7 @@ export function App() {
     const traceId = focus.view === "trace" ? focus.id : focus.flowId;
     if (traceId && v2.traces.some((t) => t.id === traceId)) return openTrace(traceId);
     if (focus.view === "process" && focus.id && v2.processes.some((p) => p.id === focus.id)) return openProcess(focus.id);
+    if (!focus.view && !focus.id && !focus.moduleId && focus.level === undefined) return setTab("home");
     const at = focus.id ? viewFor(v2, focus.id) : focus.moduleId ? viewFor(v2, focus.moduleId) : null;
     setTab("architecture");
     setArch(
@@ -262,7 +294,9 @@ export function App() {
   // Compare mode: the diff against an older map, with removed boxes drawn as ghosts.
   const diff = useMemo(() => (v2 && compare ? diffMaps(compare.before, v2) : null), [v2, compare]);
   const archMap = useMemo(() => (v2 && compare && diff ? withRemoved(v2, compare.before, diff) : v2), [v2, compare, diff]);
-  const archGraph = useMemo(() => (archMap ? architectureGraph(archMap, arch.level, arch.focus) : null), [archMap, arch.level, arch.focus]);
+  const archGraph = useMemo(() => (archMap ? viewerGraph(archMap, arch.level, arch.focus) : null), [archMap, arch.level, arch.focus]);
+  // Business areas are drawn once each; older links name them per container ("d:orders@api").
+  const archSel = archGraph?.level === 2 && !archGraph.focus ? arch.sel?.replace(/@.*$/, "") ?? null : arch.sel;
   const marks = useMemo(() => (diff && archGraph ? archMarks(archGraph.nodes, diff) : null), [diff, archGraph]);
   const startCompare = useCallback(
     async (body: Parameters<typeof api.compare>[1]) => {
@@ -299,10 +333,15 @@ export function App() {
       .refs(projectId)
       .then((report) => live && setRefs({ projectId, report, error: null }))
       .catch((err: Error) => live && setRefs({ projectId, report: null, error: err.message }));
+    api
+      .changes(projectId)
+      .then((report) => live && setChanges({ projectId, report }))
+      .catch(() => {});
     return () => {
       live = false;
     };
-  }, [projectId, modifiedAt]);
+  }, [projectId, modifiedAt, refsRun]);
+  const changesNow = changes && changes.projectId === projectId ? changes.report : null;
   const refsNow = refs && refs.projectId === projectId ? refs : null;
   const staleCount = refsNow?.report && !refsNow.report.noSource ? refsNow.report.stale.length : 0;
   const rows = useMemo(() => {
@@ -393,15 +432,59 @@ export function App() {
 
   useEffect(() => setPlaying(false), [tab]);
 
+  // --- tour -----------------------------------------------------------------------
+  const tour = useMemo<TourStep[]>(() => {
+    if (!v2) return [];
+    const first = keyJourneys(v2, 1)[0];
+    const p = first && v2.processes.find((x) => x.id === first.id);
+    const linked = p?.nodes.find((n) => n.implementedBy?.length);
+    const ib = linked?.implementedBy?.[0];
+    const t = ib && v2.traces.find((x) => x.id === ib.trace);
+    const service = v2.containers.find((c) => c.kind === "service") ?? v2.containers[0];
+    if (!p || !linked || !ib || !t || !service) return [];
+    const codeStep = (ib.steps ?? []).find((n) => t.steps[n - 1]?.code?.length) ?? ib.steps?.[0] ?? 1;
+    return [
+      { title: "Your app at a glance", text: "This page says what the app does, in plain words. Come back to it any time with Home.", show: () => setTab("home") },
+      {
+        title: "What runs, and what it talks to",
+        text: `Click any box to see what it does. Here is ${service.name} with everything it talks to. Double-click a box with › to look inside.`,
+        show: () => {
+          setTab("architecture");
+          setArch({ level: 1, sel: `c:${service.id}`, edge: null, trace: null });
+        },
+      },
+      { title: "What happens, step by step", text: `"${p.name}" reads from top to bottom. Press Play to walk through it, or click a step for details.`, show: () => openProcess(p.id) },
+      { title: "The code behind a step", text: "Each step links to the real code: which part calls which, with the file and line to open in your editor. Press / to search anything, and ? for help.", show: () => openTrace(t.id, ib.steps ?? [], codeStep) },
+    ];
+  }, [v2, openProcess, openTrace]);
+  const endTour = useCallback(() => {
+    markTourSeen();
+    setTourAt(null);
+  }, []);
+  const startTour = useCallback(() => {
+    setHelp(false);
+    setOnly(false);
+    setTourAt(0);
+  }, []);
+  // First visit, and nobody asked for a particular page: offer the tour.
+  const offered = useRef(false);
+  useEffect(() => {
+    if (offered.current || tour.length === 0) return;
+    offered.current = true;
+    if (tab === "home" && !tourSeen()) setTourAt(0);
+  }, [tour, tab]);
+
   // --- URL ----------------------------------------------------------------
   useEffect(() => {
     const p = new URLSearchParams();
     if (projectId) p.set("project", projectId);
-    if (tab === "architecture") {
+    if (tab === "home") {
+      /* the project alone is the home page */
+    } else if (tab === "architecture") {
       p.set("level", String(archGraph?.level ?? arch.level));
       const f = archGraph ? archGraph.focus : arch.focus;
       if (f) p.set("focus", f);
-      if (arch.sel) p.set("sel", arch.sel);
+      if (archSel) p.set("sel", archSel);
       if (arch.edge) p.set("edge", arch.edge);
       if (traceHighlight) p.set("trace", traceHighlight.id);
     } else if (tab === "traces") {
@@ -418,7 +501,7 @@ export function App() {
     }
     const nextUrl = `${window.location.pathname}${p.size ? `?${p}` : ""}`;
     if (nextUrl !== `${window.location.pathname}${window.location.search}`) window.history.replaceState(null, "", nextUrl);
-  }, [projectId, tab, arch, archGraph, traceHighlight, tr, pr]);
+  }, [projectId, tab, arch, archSel, archGraph, traceHighlight, tr, pr]);
 
   useEffect(() => {
     document.title = v2 ? `${v2.project.name} · flow-diag` : "flow-diag";
@@ -436,6 +519,18 @@ export function App() {
         e.preventDefault();
         return;
       }
+      if (e.key === "?") {
+        setHelp(true);
+        e.preventDefault();
+        return;
+      }
+      if (help) return;
+      if (only && e.key === "Escape") return setOnly(false);
+      if (e.key === "f" || e.key === "F") {
+        if (tab !== "home" && tab !== "inventory") setOnly((o) => !o);
+        return;
+      }
+      if (tab === "home" || tab === "inventory") return;
       if (tab === "architecture") {
         if (e.key === "Backspace" && crumbs.length > 1) {
           const up = crumbs[crumbs.length - 2]!;
@@ -461,7 +556,7 @@ export function App() {
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [next, prev, togglePlay, tab, crumbs, navigateArch, trace, showTraceOnArchitecture, openProcessForStep]);
+  }, [next, prev, togglePlay, tab, help, only, crumbs, navigateArch, trace, showTraceOnArchitecture, openProcessForStep]);
 
   const forgetCurrent = async () => {
     if (!projectId) return;
@@ -521,22 +616,60 @@ export function App() {
     body = (
       <EmptyState title={`Nothing to draw for ${v2.project.name} yet`}>
         <p className="body">
-          The map has no containers yet: the apps, services, databases and outside systems that make up the project. Ask
+          The map does not say yet what runs: the apps, services, databases and outside services that make up the project. Ask
           your agent to run <code>/flow-diag:map</code> in Claude Code, or "map this project with flow-diag" in other
           clients. This page updates as soon as the map is saved.
         </p>
       </EmptyState>
     );
+  } else if (tab === "home" && v2 && projectId) {
+    body = (
+      <HomeView
+        projectId={projectId}
+        map={v2}
+        stale={staleCount}
+        changes={changesNow}
+        uncovered={rows.filter((r) => r.status === "uncovered").length}
+        onSearch={() => globalSearchRef.current?.focus()}
+        onTour={startTour}
+        onJourney={(id, step) => openProcess(id, step ?? null)}
+        onJourneys={() => setTab("processes")}
+        onPart={openBox}
+        onPicture={() => {
+          setTab("architecture");
+          setArch({ level: 1, sel: null, edge: null, trace: null });
+        }}
+        onArea={openBox}
+        onStale={() => openInventory({ query: "", status: "", showStale: true })}
+        onUncovered={() => openInventory({ query: "", status: "uncovered", showStale: false })}
+        onCompare={() => void startCompare({ source: "git", ref: "HEAD" })}
+      />
+    );
   } else if (tab === "architecture" && v2 && archGraph) {
     body = (
-      <div className="workspace">
-        <ArchNav ref={searchRef} map={v2} level={archGraph.level} focus={archGraph.focus} selected={arch.sel} onNavigate={navigateArch} />
+      <Workspace
+        view="architecture"
+        focus={only}
+        leftName="Parts"
+        left={<ArchNav ref={searchRef} map={v2} level={archGraph.level} focus={archGraph.focus} selected={archSel} onNavigate={navigateArch} />}
+        selection={arch.edge ?? archSel}
+        right={
+          <ArchInspector
+            map={v2}
+            root={mapRes.project.root}
+            graph={archGraph}
+            selected={archSel}
+            selectedEdge={arch.edge}
+            onSelect={(sel) => setArch((a) => ({ ...a, sel, edge: null }))}
+            onNavigate={navigateArch}
+            onOpenTrace={(id) => openTrace(id)}
+            onOpenProcess={(id) => openProcess(id)}
+          />
+        }
+      >
         <main className="stage">
           <div className="stage-head">
-            <div className="stage-title">
-              <h1>{v2.project.name}</h1>
-              <p className="muted">{v2.project.description ?? "Architecture: what runs, the business domains inside it, and how the parts talk."}</p>
-            </div>
+            <Crumbs crumbs={crumbs} onNavigate={navigateArch} />
             <div className="stage-actions">
               <CompareMenu active={!!compare} onGit={() => void startCompare({ source: "git", ref: "HEAD" })} onFile={() => fileRef.current?.click()} onStop={() => setCompare(null)} />
               <input
@@ -551,6 +684,7 @@ export function App() {
                 }}
               />
               <ExportMenu map={v2} target={{ view: "architecture", graph: archGraph, title: `${v2.project.name} · ${crumbs.map((c) => c.label).join(" › ")}` }} />
+              <OnlyButton on={only} onToggle={() => setOnly((o) => !o)} />
             </div>
           </div>
           {compareNote ? (
@@ -588,8 +722,7 @@ export function App() {
           <ArchitectureView
             map={v2}
             graph={archGraph}
-            crumbs={crumbs}
-            selected={arch.sel}
+            selected={archSel}
             selectedEdge={arch.edge}
             onSelect={(sel) => setArch((a) => ({ ...a, sel, edge: null }))}
             onSelectEdge={(edge) => setArch((a) => ({ ...a, edge, sel: edge ? null : a.sel }))}
@@ -601,86 +734,98 @@ export function App() {
             marks={marks}
           />
         </main>
-        <ArchInspector
-          map={v2}
-          root={mapRes.project.root}
-          graph={archGraph}
-          selected={arch.sel}
-          selectedEdge={arch.edge}
-          onSelect={(sel) => setArch((a) => ({ ...a, sel, edge: null }))}
-          onNavigate={navigateArch}
-          onOpenTrace={(id) => openTrace(id)}
-          onOpenProcess={(id) => openProcess(id)}
-        />
-      </div>
+      </Workspace>
     );
   } else if (tab === "traces" && v2) {
     body = (
-      <div className="workspace">
-        <AreaNav
-          ref={searchRef}
-          map={v2}
-          title="Traces"
-          label="Traces"
-          entries={v2.traces.map((t) => ({ id: t.id, name: t.name, area: t.area, meta: String(t.steps.length), search: [t.entry?.name, ...t.covers.map((c) => c.name)].join(" ") }))}
-          selected={tr.id}
-          onSelect={(id) => openTrace(id)}
-          placeholder="Filter traces"
-          empty={<>No traces yet. Run <code>/flow-diag:map</code> to trace the code.</>}
-        />
+      <Workspace
+        view="traces"
+        focus={only}
+        leftName="Code paths"
+        left={
+          <AreaNav
+            ref={searchRef}
+            map={v2}
+            recentKey={`${projectId}:traces`}
+            label="Code paths"
+            entries={v2.traces.map((t) => ({ id: t.id, name: t.name, area: t.area, search: [t.entry?.name, ...t.covers.map((c) => c.name)].join(" ") }))}
+            selected={tr.id}
+            onSelect={(id) => openTrace(id)}
+            placeholder="Find a code path"
+            empty={<>No code paths yet. Run <code>/flow-diag:map</code> to trace the code.</>}
+          />
+        }
+        selection={trace && tr.step ? `${trace.id}:${tr.step}` : null}
+        right={
+          trace ? (
+            <TraceInspector
+              map={v2}
+              root={mapRes.project.root}
+              trace={trace}
+              step={tr.step}
+              onStep={(n) => setTr((t) => ({ ...t, step: n }))}
+              onShowArchitecture={() => showTraceOnArchitecture(trace.id)}
+              onOpenProcess={(id, node) => openProcess(id, node ?? null)}
+            />
+          ) : null
+        }
+      >
         <main className="stage">
           {trace ? (
             <>
               <div className="stage-head">
-                <div className="stage-title">
-                  <h1>{trace.name}</h1>
-                  <p className="muted">
-                    {trace.entry ? `${trace.entry.kind} · ${trace.entry.name}` : "Technical trace"} · {trace.steps.length} steps
-                  </p>
-                </div>
+                <h1>{trace.name}</h1>
                 <div className="stage-actions">
-                  <Player position={position} length={length} playing={playing} onPrev={prev} onNext={next} onToggle={togglePlay} label="Trace controls" />
+                  <Player position={position} length={length} playing={playing} onPrev={prev} onNext={next} onToggle={togglePlay} label="Step controls" />
                   <ExportMenu map={v2} target={{ view: "trace", trace }} />
+                  <OnlyButton on={only} onToggle={() => setOnly((o) => !o)} />
                 </div>
               </div>
               <Progress position={position} length={length} />
               <TraceView map={v2} trace={trace} step={tr.step} highlight={tr.mark} onStep={(n) => { setPlaying(false); setTr((t) => ({ ...t, step: n })); }} fitKey={`${projectId}:${trace.id}`} />
             </>
           ) : (
-            <EmptyState title="No traces yet">
-              <p className="body">Traces show how a request moves through the code, step by step. Ask your agent to run <code>/flow-diag:map</code>.</p>
+            <EmptyState title="No code paths yet">
+              <p className="body">A code path shows how a request moves through the code, step by step. Ask your agent to run <code>/flow-diag:map</code>.</p>
             </EmptyState>
           )}
         </main>
-        {trace ? (
-          <TraceInspector
-            map={v2}
-            root={mapRes.project.root}
-            trace={trace}
-            step={tr.step}
-            onStep={(n) => setTr((t) => ({ ...t, step: n }))}
-            onShowArchitecture={() => showTraceOnArchitecture(trace.id)}
-            onOpenProcess={(id, node) => openProcess(id, node ?? null)}
-          />
-        ) : null}
-      </div>
+      </Workspace>
     );
   } else if (tab === "processes" && v2) {
     const actors = [...new Set(v2.processes.map((p) => p.actor))];
     const triggers = [...new Set(v2.processes.map((p) => p.trigger.kind))];
     body = (
-      <div className="workspace">
-        <AreaNav
+      <Workspace
+        view="processes"
+        focus={only}
+        leftName="Journeys"
+        selection={proc && pr.node ? `${proc.id}:${pr.node}` : null}
+        openRight={openRight}
+        right={
+          proc ? (
+            <ProcessInspector
+              map={v2}
+              process={proc}
+              selected={pr.node}
+              picks={pr.picks}
+              onSelect={(node) => setPr((p) => ({ ...p, node }))}
+              onPick={pick}
+              onOpenTrace={(id, steps) => openTrace(id, steps)}
+            />
+          ) : null
+        }
+        left={<AreaNav
           ref={searchRef}
           map={v2}
-          title="Processes"
-          label="Business processes"
+          recentKey={`${projectId}:processes`}
+          label="Journeys"
           entries={v2.processes
             .filter((p) => (!prFilter.actor || p.actor === prFilter.actor) && (!prFilter.trigger || p.trigger.kind === prFilter.trigger))
             .map((p) => ({ id: p.id, name: p.name, area: p.area, search: `${p.trigger.description} ${p.outcome}` }))}
           selected={pr.id}
           onSelect={(id) => openProcess(id)}
-          placeholder="Filter processes"
+          placeholder="Find a journey"
           filters={
             v2.processes.length > 1 ? (
               <div className="nav-filters">
@@ -709,66 +854,58 @@ export function App() {
               </div>
             ) : null
           }
-          empty={prFilter.actor || prFilter.trigger ? <>No process matches these filters.</> : <>No business processes yet. Run <code>/flow-diag:map</code>.</>}
-        />
+          empty={prFilter.actor || prFilter.trigger ? <>No journey matches these filters.</> : <>No journeys yet. Run <code>/flow-diag:map</code>.</>}
+        />}
+      >
         <main className="stage">
           {proc ? (
             <>
               <div className="stage-head">
-                <div className="stage-title">
-                  <h1>{proc.name}</h1>
-                  <p className="proc-trigger">
-                    <span className="proc-pill">{proc.trigger.description}</span>
-                    <span aria-hidden="true" className="proc-arrow-text">→</span>
-                    <span className="sr-only">leads to</span>
-                    <span className="proc-pill proc-pill-outcome">{proc.outcome}</span>
-                  </p>
-                  {proc.rules?.length ? (
-                    <ul className="proc-rules">
-                      {proc.rules.slice(0, 3).map((r) => (
-                        <li key={r}>{r}</li>
-                      ))}
-                      {proc.rules.length > 3 ? <li className="muted">and {proc.rules.length - 3} more (see the panel)</li> : null}
-                    </ul>
-                  ) : null}
-                </div>
+                <h1>{proc.name}</h1>
+                {changesNow?.tracked && changesNow.impact.journeys.some((j) => j.id === proc.id && j.reach === "lines") ? (
+                  <span className="chip chip-changed" title="The code behind this journey changed since the map was made. Ask your agent to run /flow-diag:refresh.">
+                    Code changed
+                  </span>
+                ) : null}
+                {proc.rules?.length ? (
+                  <button type="button" className="chip" onClick={() => { setPr((p) => ({ ...p, node: null })); setOpenRight((n) => n + 1); }} title="The business rules of this journey">
+                    Rules <span className="count">{proc.rules.length}</span>
+                  </button>
+                ) : null}
                 <div className="stage-actions">
-                  <Player position={position} length={length} playing={playing} onPrev={prev} onNext={next} onToggle={togglePlay} label="Process controls" />
+                  <Player position={position} length={length} playing={playing} onPrev={prev} onNext={next} onToggle={togglePlay} label="Step controls" />
+                  {failurePaths(proc).size ? (
+                    <button type="button" className={`btn${showFailures ? " is-on" : ""}`} aria-pressed={showFailures} onClick={toggleFailures} title="Show every way this can fail, or fold them away">
+                      Failures
+                    </button>
+                  ) : null}
                   <ExportMenu map={v2} target={{ view: "process", process: proc }} />
+                  <OnlyButton on={only} onToggle={() => setOnly((o) => !o)} />
                 </div>
               </div>
               <Progress position={position} length={length} />
-              <ProcessView map={v2} process={proc} selected={pr.node} path={path} onSelect={(node) => { setPlaying(false); setPr((p) => ({ ...p, node })); }} fitKey={`${projectId}:${proc.id}`} />
+              <ProcessView map={v2} process={proc} selected={pr.node} path={path} showFailures={showFailures} onSelect={(node) => { setPlaying(false); setPr((p) => ({ ...p, node })); }} fitKey={`${projectId}:${proc.id}`} />
             </>
           ) : (
-            <EmptyState title="No business processes yet">
-              <p className="body">Processes describe what the business does, in plain words, and link each step to the code. Ask your agent to run <code>/flow-diag:map</code>.</p>
+            <EmptyState title="No journeys yet">
+              <p className="body">A journey describes what happens in plain words, and links each step to the code. Ask your agent to run <code>/flow-diag:map</code>.</p>
             </EmptyState>
           )}
         </main>
-        {proc ? (
-          <ProcessInspector
-            map={v2}
-            process={proc}
-            selected={pr.node}
-            picks={pr.picks}
-            onSelect={(node) => setPr((p) => ({ ...p, node }))}
-            onPick={pick}
-            onOpenTrace={(id, steps) => openTrace(id, steps)}
-          />
-        ) : null}
-      </div>
+      </Workspace>
     );
   }
 
   if (tab === "inventory" && v2 && mapRes?.status === "ok" && mapRes.project.id === projectId && !projectsError) {
     body = (
-      <div className="workspace workspace-wide">
+      <div className="workspace">
         <InventoryView
           key={`${projectId}:${inv.n}`}
           map={v2}
           root={mapRes.project.root}
           rows={rows}
+          projectId={projectId!}
+          onRepaired={() => setRefsRun((n) => n + 1)}
           refs={refsNow?.report ?? null}
           refsError={refsNow?.error ?? null}
           initialQuery={inv.query}
@@ -783,15 +920,25 @@ export function App() {
 
   const TABS: Array<[Tab, string, number | null]> = v2
     ? [
+        ["home", "Home", null],
         ["architecture", "Architecture", null],
-        ["processes", "Processes", v2.processes.length],
-        ["traces", "Traces", v2.traces.length],
-        ["inventory", "Inventory", v2.inventory.length],
+        ["processes", "Journeys", v2.processes.length],
+        ["traces", "In code", v2.traces.length],
+        ["inventory", "Entry points", v2.inventory.length],
       ]
     : [];
 
+  const TAB_HINT: Record<Tab, string> = {
+    home: "What this app does, in plain words",
+    architecture: "What runs and how the parts talk",
+    processes: "What happens, step by step (business processes)",
+    traces: "How it works in code (traces)",
+    inventory: "Every page, endpoint and job (inventory)",
+  };
+
   return (
-    <div className="app">
+    <ProjectId.Provider value={projectId}>
+    <div className={`app${only ? " is-only" : ""}`}>
       <header className="topbar">
         <div className="brand">
           <LogoMark />
@@ -809,6 +956,7 @@ export function App() {
                 setArch({ level: 1, sel: null, edge: null, trace: null });
                 setCompare(null);
                 setCompareNote(null);
+                setTab("home");
                 setProjectId(e.target.value);
               }}
             >
@@ -824,7 +972,7 @@ export function App() {
         {v2 ? (
           <nav className="view-tabs" aria-label="View">
             {TABS.map(([id, name, count]) => (
-              <button key={id} type="button" className={`view-tab${tab === id ? " is-active" : ""}`} aria-current={tab === id ? "page" : undefined} onClick={() => setTab(id)}>
+              <button key={id} type="button" className={`view-tab${tab === id ? " is-active" : ""}`} aria-current={tab === id ? "page" : undefined} title={TAB_HINT[id]} data-tab={id} onClick={() => setTab(id)}>
                 {name}
                 {count !== null ? <span className="view-tab-count">{count}</span> : null}
               </button>
@@ -834,8 +982,8 @@ export function App() {
         {v2 ? <GlobalSearch ref={globalSearchRef} map={v2} onGo={goSearch} /> : null}
         <div className="topbar-spacer" />
         {v2 && staleCount > 0 ? (
-          <button type="button" className="stale-badge" onClick={() => openInventory({ query: "", status: "", showStale: true })} title="Code references that no longer match the code">
-            <span aria-hidden="true">⚠</span> {staleCount} stale reference{staleCount === 1 ? "" : "s"}
+          <button type="button" className="stale-badge" onClick={() => openInventory({ query: "", status: "", showStale: true })} title="Links to code that has moved or changed">
+            {staleCount} outdated link{staleCount === 1 ? "" : "s"}
           </button>
         ) : null}
         {project?.modifiedAt ? (
@@ -845,12 +993,26 @@ export function App() {
         ) : null}
         <span className={`link-state link-${link}`} role="status">
           <span className="link-dot" aria-hidden="true" />
-          {linkLabel}
+          <span className="link-text">{linkLabel}</span>
         </span>
+        <button type="button" className="icon-btn theme-toggle" onClick={() => setHelp(true)} aria-label="Help" title="Help and keys (?)">
+          <HelpIcon />
+        </button>
         <ThemeToggle />
       </header>
       {body}
+      {help ? <HelpDialog onClose={() => setHelp(false)} onTour={tour.length ? startTour : null} /> : null}
+      {tourAt !== null && tour[tourAt] ? <Tour steps={tour} at={tourAt} onMove={setTourAt} onEnd={endTour} /> : null}
     </div>
+    </ProjectId.Provider>
+  );
+}
+
+function OnlyButton({ on, onToggle }: { on: boolean; onToggle: () => void }) {
+  return (
+    <button type="button" className="btn only-btn" onClick={onToggle} aria-pressed={on} aria-label={on ? "Show everything again" : "Only the diagram"} title={on ? "Show everything again (Esc)" : "Only the diagram (F)"}>
+      {on ? "Exit" : <ExpandIcon />}
+    </button>
   );
 }
 

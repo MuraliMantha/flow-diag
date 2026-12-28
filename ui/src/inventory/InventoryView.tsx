@@ -3,9 +3,12 @@ import { areaCoverage, type EntryStatus, type InventoryRow } from "../../../src/
 import type { FlowMap } from "../../../src/shared/schema";
 import type { RefReport, StaleRef } from "../api";
 import { CodeRef } from "../components/CodeRef";
+import { RepairLinks } from "./RepairLinks";
 import { SearchIcon } from "../components/Icons";
 
 interface Props {
+  projectId: string;
+  onRepaired: () => void;
   map: FlowMap;
   root: string;
   rows: InventoryRow[];
@@ -21,7 +24,7 @@ interface Props {
 
 type SortKey = "kind" | "name" | "area" | "container" | "module" | "traces" | "status";
 
-const STATUS_NAMES: Record<EntryStatus, string> = { covered: "Covered", uncovered: "Not traced", ignored: "Ignored", stale: "Stale code ref" };
+const STATUS_NAMES: Record<EntryStatus, string> = { covered: "Explained", uncovered: "Not explained", ignored: "Ignored", stale: "Outdated link" };
 const STATUS_ORDER: EntryStatus[] = ["stale", "uncovered", "covered", "ignored"];
 const FIRST_SLICE = 80;
 const NEXT_SLICE = 200;
@@ -34,7 +37,7 @@ function whereTarget(where: string): { trace: string; step?: number } | { box: s
   return b ? { box: b[1]! } : null;
 }
 
-export function InventoryView({ map, root, rows, refs, refsError, initialQuery, initialStatus, showStale, onOpenTrace, onOpenBox }: Props) {
+export function InventoryView({ projectId, onRepaired, map, root, rows, refs, refsError, initialQuery, initialStatus, showStale, onOpenTrace, onOpenBox }: Props) {
   const [query, setQuery] = useState(initialQuery);
   const [kind, setKind] = useState("");
   const [area, setArea] = useState("");
@@ -117,9 +120,9 @@ export function InventoryView({ map, root, rows, refs, refsError, initialQuery, 
     <main className="stage inventory">
       <div className="stage-head">
         <div className="stage-title">
-          <h1>Inventory</h1>
+          <h1>Entry points</h1>
           <p className="muted">
-            Every page, endpoint, job, webhook and consumer in the code. {covered} of {total} covered by a trace or ignored.
+            Every page, endpoint, job and webhook where something can start. {covered} of {total} are explained.
           </p>
         </div>
       </div>
@@ -148,12 +151,12 @@ export function InventoryView({ map, root, rows, refs, refsError, initialQuery, 
         {refs && refs.stale.length && !refs.noSource ? (
           <section className={`inv-stale${staleOpen ? " is-open" : ""}`}>
             <button type="button" className="inv-stale-head" aria-expanded={staleOpen} onClick={() => setStaleOpen((o) => !o)}>
-              <span aria-hidden="true">⚠</span> {refs.stale.length} stale code reference{refs.stale.length === 1 ? "" : "s"} of {refs.checked}
+              <span aria-hidden="true">⚠</span> {refs.stale.length} outdated link{refs.stale.length === 1 ? "" : "s"} to the code, of {refs.checked}
               <span className="muted small">{staleOpen ? "Hide" : "Show"}</span>
             </button>
             {staleOpen ? (
               <>
-                <p className="muted small">Ask your agent to run <code>check_refs</code> and fix them, or run <code>/flow-diag:map</code> again.</p>
+                <RepairLinks projectId={projectId} onDone={onRepaired} />
                 <ul className="inv-stale-list">
                   {refs.stale.map((s: StaleRef, i) => {
                     const target = whereTarget(s.where);
@@ -186,7 +189,7 @@ export function InventoryView({ map, root, rows, refs, refsError, initialQuery, 
             <label className="search">
               <SearchIcon />
               <span className="sr-only">Filter entries</span>
-              <input type="search" placeholder="Filter by name, path, module or trace" value={query} onChange={(e) => setQuery(e.target.value)} />
+              <input type="search" placeholder="Filter by name, path, module or code path" value={query} onChange={(e) => setQuery(e.target.value)} />
             </label>
             <select value={kind} onChange={(e) => setKind(e.target.value)} aria-label="Kind">
               <option value="">Every kind</option>
@@ -220,9 +223,9 @@ export function InventoryView({ map, root, rows, refs, refsError, initialQuery, 
                   {head("kind", "Kind")}
                   {head("name", "Name")}
                   {head("area", "Area")}
-                  {head("container", "Container")}
+                  {head("container", "Runs in")}
                   {head("module", "Module")}
-                  {head("traces", "Traces")}
+                  {head("traces", "In code")}
                   {head("status", "Status")}
                 </tr>
               </thead>

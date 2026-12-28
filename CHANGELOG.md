@@ -1,5 +1,41 @@
 # Changelog
 
+## 1.0.0-rc.2
+
+The viewer is easier to read, the map keeps up with the code, and it helps with daily changes. Existing maps, tools and links keep working.
+
+### Clear
+
+- **Home page** in plain words: what the app does, the journeys to read first, what it is built from, its business areas, and changes since the last commit. Built from the saved map, without AI.
+- **Journeys read from top to bottom** and fit a laptop screen. Labels wrap and are never cut. Ways a journey can fail start folded ("+2 ways this can fail").
+- **Architecture in rows** (people, apps, services, background workers, data, outside services). Lines run between the boxes, never through them. Business areas are cards, one per area, with lines for the selected card only.
+- **Code paths** narrow their columns to fit and show every label in full.
+- **Room for the diagram**: both side panels fold to a rail and can be resized, and this is remembered. On smaller windows the details open over the diagram. `F` shows only the diagram. The header is one line.
+- **Every view opens at a readable size**, at the top.
+- **Plain words** in the tabs, levels, lists and details, with the technical term beside the level names and in the help.
+- **Calmer lists**: areas are folded except the current one, names stay on one line, and recent items come first.
+- **Tour and help**: a four-step tour on the first visit, and `?` for the keys and words.
+- The layout library (ELK) is replaced by a small layout of our own: same picture every time, no background worker, and a smaller download.
+- Dev: `npm run test:browser` checks every view on a laptop and a large screen, in light and dark, on a large made-up map, including accessibility. It runs in CI and replaces the `scripts/*-check.mjs` helpers.
+
+### Trustworthy
+
+- **Repair moved links**: `flow-diag refresh`, the `refresh_links` tool, or **Repair links** in the viewer. A link moves only when git shows where the same line went, or when the function has a single definition in the file. You see every move before it is saved; the rest is listed for a look.
+- **"Code changed since this map: N journeys to review"** on the home page. The map records the commit it was checked against (new optional `checked` field), per repository when a folder holds several.
+- **`/flow-diag:refresh`** re-reads only the code paths whose code changed. New tool `mark_checked` records the ones that were still right.
+- **`flow-diag check --ci`** fails a build on an invalid map or outdated links; `--strict` also on journeys to review.
+- **`flow-diag doctor`** finds common problems and says how to fix each.
+- The viewer picks the next free port when its own is taken.
+
+### Daily
+
+- **Impact**: `flow-diag impact`, the `impact` tool and `/flow-diag:impact` name the journeys, steps and rules a change touches. Files the map does not know are reported as unknown, never as "no impact".
+- **Pull request comment**: a GitHub Action that posts the impact and keeps one comment up to date. It runs in your own CI.
+- **Explain**: `flow-diag explain <topic, file or endpoint>` and the `explain` tool.
+- **Agent set-up**: `flow-diag setup` adds a short note to CLAUDE.md or AGENTS.md, and `--git-hook` prints the impact after each commit. Both show the text first and change nothing without `--yes`.
+- **Test checklist** export: one item per way through a journey, failures included, plus its rules.
+- **Code beside a step**: **Show** next to a code link. Only lines the map points at, only inside the project, never `.env` or key files, and only to the viewer's own page.
+
 ## 1.0.0-rc.1
 
 Polish: accessibility, performance, themes, and empty and error states. The release candidate for 1.0.

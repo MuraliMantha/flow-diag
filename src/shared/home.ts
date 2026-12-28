@@ -1,0 +1,94 @@
+/** What the home page says about a project, worked out from the map alone. Pure and dependency-free. */
+import { sectionOf } from "./band-layout.js";
+import type { FlowMap, Process } from "./schema.js";
+
+export interface HomeJourney {
+  id: string;
+  name: string;
+  area: string;
+  areaName: string;
+  outcome: string;
+  /** Entry points (pages, endpoints, jobs...) its code paths cover. */
+  entries: number;
+}
+
+export interface HomePart {
+  label: string;
+  items: Array<{ id: string; name: string; note: string }>;
+}
+
+const PLURAL = (n: number, one: string, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
+
+function traceIds(p: Process): Set<string> {
+  return new Set([...(p.traces ?? []), ...p.nodes.flatMap((n) => (n.implementedBy ?? []).map((i) => i.trace))]);
+}
+
+/**
+ * The journeys to read first. The rule (also shown on the page): journeys a
+ * person starts come before automatic ones, then the ones that cover the most
+ * entry points; one per business area until every area had a turn.
+ */
+export function keyJourneys(map: FlowMap, max = 6): HomeJourney[] {
+  const covers = new Map(map.traces.map((t) => [t.id, new Set(t.covers.map((c) => `${c.kind} ${c.name.toLowerCase()}`))]));
+  const people = new Set(map.actors.filter((a) => a.kind === "person").map((a) => a.id));
+  const areaName = new Map(map.domains.map((d) => [d.id, d.name]));
+  const all = map.processes.map((p) => {
+    const entries = new Set([...traceIds(p)].flatMap((t) => [...(covers.get(t) ?? [])])).size;
+    return { p, entries, person: people.has(p.actor) && p.trigger.kind === "user-action" };
+  });
+  all.sort((a, b) => Number(b.person) - Number(a.person) || b.entries - a.entries || a.p.name.localeCompare(b.p.name));
+  const seen = new Map<string, number>();
+  const turn = all.map((x) => {
+    const n = seen.get(x.p.area) ?? 0;
+    seen.set(x.p.area, n + 1);
+    return { ...x, n };
+  });
+  return turn
+    .sort((a, b) => a.n - b.n)
+    .slice(0, max)
+    .map(({ p, entries }) => ({ id: p.id, name: p.name, area: p.area, areaName: areaName.get(p.area) ?? p.area, outcome: p.outcome, entries }));
+}
+
+const PART: Array<[string, string]> = [
+  ["frontend", "Apps people open"],
+  ["service", "Services behind them"],
+  ["worker", "Background workers"],
+  ["data", "Where data is kept"],
+  ["external", "Outside services"],
+];
+
+/** What the system is made of, as named lists instead of a diagram. */
+export function builtFrom(map: FlowMap): HomePart[] {
+  return PART.map(([section, label]) => ({
+    label,
+    items: map.containers
+      .filter((c) => sectionOf({ type: "container", kind: c.kind, external: c.kind === "external" || c.external === true }) === section)
+      .map((c) => ({ id: c.id, name: c.name, note: c.summary })),
+  })).filter((p) => p.items.length);
+}
+
+/** One or two sentences with the facts of the project. */
+export function headline(map: FlowMap): string {
+  const people = map.actors.filter((a) => a.kind === "person").map((a) => a.name);
+  const list = people.length > 4 ? `${people.slice(0, 3).join(", ")} and ${people.length - 3} more` : people.length > 1 ? `${people.slice(0, -1).join(", ")} and ${people.at(-1)}` : people[0];
+  const facts = [
+    map.domains.length ? PLURAL(map.domains.length, "business area") : "",
+    map.processes.length ? PLURAL(map.processes.length, "journey") : "",
+    map.inventory.length ? PLURAL(map.inventory.length, "entry point") : "",
+  ].filter(Boolean);
+  const made = facts.length > 1 ? `${facts.slice(0, -1).join(", ")} and ${facts.at(-1)}` : facts[0];
+  return [list ? `Used by ${list}.` : "", made ? `It has ${made}.` : ""].filter(Boolean).join(" ");
+}
+
+export interface HomeArea {
+  id: string;
+  name: string;
+  summary: string;
+  journeys: number;
+}
+
+export function homeAreas(map: FlowMap): HomeArea[] {
+  return map.domains
+    .map((d) => ({ id: d.id, name: d.name, summary: d.summary, journeys: map.processes.filter((p) => p.area === d.id).length }))
+    .sort((a, b) => b.journeys - a.journeys || a.name.localeCompare(b.name));
+}

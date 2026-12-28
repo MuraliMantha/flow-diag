@@ -26,9 +26,9 @@ export const LogoMark = ({ size = 22 }: { size?: number }) => (
   <svg width={size} height={size} viewBox="0 0 32 32" aria-hidden="true" focusable="false">
     <rect width="32" height="32" rx="8" fill="var(--surface-3)" />
     <path d="M9 10L23 10L16 23" stroke="var(--text-2)" strokeWidth="1.6" fill="none" />
-    <circle cx="9" cy="10" r="3.5" fill="var(--layer-frontend)" />
+    <circle cx="9" cy="10" r="3.5" fill="var(--tone-frontend)" />
     <circle cx="23" cy="10" r="3.5" fill="var(--accent)" />
-    <circle cx="16" cy="23" r="3.5" fill="var(--layer-core)" />
+    <circle cx="16" cy="23" r="3.5" fill="var(--tone-service)" />
   </svg>
 );
 
@@ -127,5 +127,29 @@ export const AutoThemeIcon = (p: IconProps) => (
   <Icon {...p}>
     <circle cx="12" cy="12" r="8" />
     <path d="M12 4a8 8 0 0 1 0 16z" fill="currentColor" />
+  </Icon>
+);
+
+export const PanelLeftIcon = (p: IconProps) => (
+  <Icon {...p}>
+    <rect x="3" y="4" width="18" height="16" rx="2" />
+    <path d="M9 4v16" />
+  </Icon>
+);
+export const PanelRightIcon = (p: IconProps) => (
+  <Icon {...p}>
+    <rect x="3" y="4" width="18" height="16" rx="2" />
+    <path d="M15 4v16" />
+  </Icon>
+);
+export const ExpandIcon = (p: IconProps) => (
+  <Icon {...p}>
+    <path d="M14 4h6v6M20 4l-7 7M10 20H4v-6M4 20l7-7" />
+  </Icon>
+);
+export const HelpIcon = (p: IconProps) => (
+  <Icon {...p}>
+    <circle cx="12" cy="12" r="9" />
+    <path d="M9.5 9.5a2.5 2.5 0 1 1 3.4 2.3c-.6.3-.9.8-.9 1.4v.3M12 16.8v.1" />
   </Icon>
 );

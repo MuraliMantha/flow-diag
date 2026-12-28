@@ -12,7 +12,7 @@ interface Props {
 }
 
 const TRIGGER: Record<string, string> = {
-  "user-action": "Someone does something",
+  "user-action": "",
   schedule: "On a schedule",
   webhook: "An outside system calls in",
   event: "An event happens",
@@ -74,13 +74,13 @@ export function ProcessInspector({ map, process, selected, picks, onSelect, onPi
                     ))}
                   </ol>
                   <button type="button" className="btn btn-quiet impl-open" onClick={() => onOpenTrace(ib.trace, steps)}>
-                    Open the trace at {steps.length === 1 ? "this step" : "these steps"} ›
+                    See the code for {steps.length === 1 ? "this step" : "these steps"} ›
                   </button>
                 </div>
               );
             })
           ) : (
-            <p className="body muted">{node.type === "decision" || node.type === "end" || node.type === "failure" ? "A business outcome or choice; the steps around it show the code." : "No technical steps are linked to this step yet."}</p>
+            <p className="body muted">{node.type === "decision" || node.type === "end" || node.type === "failure" ? "A business outcome or choice; the steps around it show the code." : "No code is linked to this step yet."}</p>
           )}
         </section>
       </aside>
@@ -90,7 +90,7 @@ export function ProcessInspector({ map, process, selected, picks, onSelect, onPi
   return (
     <aside className="inspector" aria-label="Details">
       <section className="panel">
-        <p className="eyebrow">Business process · {map.domains.find((d) => d.id === process.area)?.name ?? process.area}</p>
+        <p className="eyebrow">Journey · {map.domains.find((d) => d.id === process.area)?.name ?? process.area}</p>
         <h2 className="panel-title">{process.name}</h2>
         {process.summary ? <p className="body">{process.summary}</p> : null}
         <dl className="proc-facts">
@@ -99,13 +99,14 @@ export function ProcessInspector({ map, process, selected, picks, onSelect, onPi
             <dd>{laneName(map, process.actor)}</dd>
           </div>
           <div>
-            <dt>Trigger</dt>
+            <dt>Starts when</dt>
             <dd>
-              {process.trigger.description} <span className="muted small">({TRIGGER[process.trigger.kind] ?? process.trigger.kind})</span>
+              {process.trigger.description}
+              {TRIGGER[process.trigger.kind] ? <span className="muted small"> {TRIGGER[process.trigger.kind]}.</span> : null}
             </dd>
           </div>
           <div>
-            <dt>Outcome</dt>
+            <dt>Ends with</dt>
             <dd>{process.outcome}</dd>
           </div>
         </dl>
@@ -119,7 +120,8 @@ export function ProcessInspector({ map, process, selected, picks, onSelect, onPi
             </ul>
           </>
         ) : null}
-        <h3 className="subhead">Steps</h3>
+        <details className="fold">
+          <summary>All steps <span className="count">{process.nodes.length}</span></summary>
         <ol className="step-list">
           {process.nodes.map((n, i) => (
             <li key={n.id}>
@@ -130,10 +132,11 @@ export function ProcessInspector({ map, process, selected, picks, onSelect, onPi
             </li>
           ))}
         </ol>
+        </details>
       </section>
       <section className="panel panel-hint">
         <ul className="shortcut-list">
-          <li>Click a step, then “How it works” to see the code path</li>
+          <li>Click a step to see how it works</li>
           <li><kbd>←</kbd> <kbd>→</kbd> walk the path, <kbd>Space</kbd> play</li>
           <li>Pick a branch at a decision to play it</li>
           <li><kbd>Esc</kbd> clear</li>

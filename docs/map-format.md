@@ -31,6 +31,12 @@ A complete example is [examples/shop/.flow-diag/map.json](../examples/shop/.flow
 
 Every collection may be left out and defaults to empty. `generatedAt` and `generator` are filled in by flow-diag when it saves. Saving an unchanged map does not touch the file, so it stays byte-for-byte stable in git.
 
+`checked` is optional and also written by flow-diag: the commit the map was last checked against, per git repository (`"."` is the project folder), and the code paths checked since then.
+
+```json
+"checked": { "at": "2026-12-04T10:00:00.000Z", "commits": { ".": "<commit>" } }
+```
+
 ## Ids
 
 Ids are 1–64 characters: lowercase letters, digits, `-` and `_`, starting with a letter or digit. An id is unique across actors, containers, domains and modules together, so any box can be named by its id alone. Keep ids stable across runs; rename by changing `name`.

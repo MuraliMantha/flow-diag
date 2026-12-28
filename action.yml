@@ -1,0 +1,56 @@
+name: flow-diag impact
+description: Comment on a pull request with the business journeys it affects, from the project's flow-diag map. Runs in your own CI; no code leaves it.
+branding:
+  icon: git-pull-request
+  color: orange
+inputs:
+  project:
+    description: Folder that holds .flow-diag/map.json
+    default: "."
+  base:
+    description: Compare with this commit. Default, the commit the pull request branches from.
+    default: ""
+  version:
+    description: flow-diag version from npm
+    default: "next"
+  comment:
+    description: "'true' to comment on the pull request (needs pull-requests: write). The result is always in the job summary."
+    default: "true"
+  token:
+    description: Token used for the comment
+    default: ${{ github.token }}
+runs:
+  using: composite
+  steps:
+    - name: Work out the impact
+      shell: bash
+      env:
+        PROJECT: ${{ inputs.project }}
+        BASE: ${{ inputs.base || github.event.pull_request.base.sha }}
+        VERSION: ${{ inputs.version }}
+      run: |
+        set -euo pipefail
+        if [ -z "$BASE" ]; then echo "::error::Give 'base' when this is not a pull request."; exit 1; fi
+        # A shallow checkout has no history to compare with.
+        if [ "$(git rev-parse --is-shallow-repository)" = "true" ]; then git fetch --quiet --unshallow origin || true; fi
+        git cat-file -e "$BASE^{commit}" 2>/dev/null || git fetch --quiet origin "$BASE"
+        npx --yes "flow-diag@$VERSION" impact --project "$PROJECT" --base "$BASE" --format markdown > "$RUNNER_TEMP/flow-diag-impact.md"
+        cat "$RUNNER_TEMP/flow-diag-impact.md" >> "$GITHUB_STEP_SUMMARY"
+    - name: Comment
+      if: ${{ inputs.comment == 'true' && github.event.pull_request.number }}
+      shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.token }}
+        REPO: ${{ github.repository }}
+        PR: ${{ github.event.pull_request.number }}
+      run: |
+        set -euo pipefail
+        BODY="$RUNNER_TEMP/flow-diag-impact.md"
+        head -c 60000 "$BODY" > "$BODY.cut"
+        # One comment per pull request, kept up to date.
+        ID="$(gh api --paginate "repos/$REPO/issues/$PR/comments" --jq '.[] | select(.user.type == "Bot" and (.body | startswith("<!-- flow-diag-impact -->"))) | .id' | head -n 1 || true)"
+        if [ -n "$ID" ]; then
+          gh api --method PATCH "repos/$REPO/issues/comments/$ID" -F body=@"$BODY.cut" --silent || echo "::warning::Could not update the comment (pull requests from forks may not comment)."
+        else
+          gh api --method POST "repos/$REPO/issues/$PR/comments" -F body=@"$BODY.cut" --silent || echo "::warning::Could not comment (pull requests from forks may not comment). The result is in the job summary."
+        fi

@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import { mapChecklist } from "../../../src/shared/checklist";
 import type { FlowMap } from "../../../src/shared/schema";
 import { download, exportMarkdown, exportMermaid, exportSvg, svgToPng, type ExportTarget } from "../exporting";
 
@@ -72,6 +73,14 @@ export function ExportMenu({ map, target }: Props) {
       () => {
         const name = target.view === "trace" ? `trace-${target.trace.id}` : target.view === "process" ? `process-${target.process.id}` : `architecture-L${target.graph.level}`;
         download(`${base}-${name}.mmd`, new Blob([`${exportMermaid(map, target)}\n`], { type: "text/plain" }));
+      },
+    ],
+    [
+      "Test checklist",
+      target.view === "process" ? "Every way through this journey, failures included" : "Every way through every journey",
+      () => {
+        const only = target.view === "process" ? target.process.id : undefined;
+        download(`${base}-${only ? `${only}-` : ""}tests.md`, new Blob([mapChecklist(map, only)], { type: "text/markdown" }));
       },
     ],
     [
