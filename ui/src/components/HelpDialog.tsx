@@ -17,14 +17,16 @@ const KEYS: Array<[string[], string]> = [
 
 const WORDS: Array<[string, string, string]> = [
   ["Journey", "business process", "What happens, in plain words, from a trigger to an outcome."],
-  ["How it works in code", "trace", "The same thing step by step through the real functions."],
+  ["Code path", "trace", "The same thing step by step through the real functions."],
   ["What runs", "containers", "Every app, service, worker and database that is running."],
   ["Business area", "domain", "A part of the business, such as billing or support."],
   ["Code module", "module", "A package or app in the code that belongs to one business area."],
-  ["Entry point", "inventory entry", "A page, endpoint, job or webhook where something can start."],
+  ["Starting point", "entry point", "A page, endpoint, job or webhook where something can start."],
 ];
 
-export function HelpDialog({ onClose, onTour }: { onClose: () => void; onTour: (() => void) | null }) {
+const SIMPLE_KEYS = new Set(["Search everything", "Previous or next step", "Zoom in or out", "Show the whole picture", "Close or clear"]);
+
+export function HelpDialog({ simple, onClose, onTour }: { simple: boolean; onClose: () => void; onTour: (() => void) | null }) {
   const ref = useRef<HTMLDialogElement>(null);
   useEffect(() => {
     const d = ref.current!;
@@ -47,7 +49,7 @@ export function HelpDialog({ onClose, onTour }: { onClose: () => void; onTour: (
         </div>
         <h2>Keys</h2>
         <dl className="help-keys">
-          {KEYS.map(([keys, what]) => (
+          {KEYS.filter(([, what]) => !simple || SIMPLE_KEYS.has(what)).map(([keys, what]) => (
             <div key={what}>
               <dt>
                 {keys.map((k) => (
@@ -60,10 +62,10 @@ export function HelpDialog({ onClose, onTour }: { onClose: () => void; onTour: (
         </dl>
         <h2>Words</h2>
         <dl className="help-words">
-          {WORDS.map(([name, term, what]) => (
+          {(simple ? WORDS.slice(0, 1) : WORDS).map(([name, term, what]) => (
             <div key={name}>
               <dt>
-                {name} <span className="muted small">{term}</span>
+                {name} {simple ? null : <span className="muted small">{term}</span>}
               </dt>
               <dd>{what}</dd>
             </div>

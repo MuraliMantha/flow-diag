@@ -9,7 +9,7 @@ const test = base.extend<{ id: string }>({
     const errors: string[] = [];
     page.on("pageerror", (e) => errors.push(String(e)));
     page.on("console", (m) => m.type() === "error" && errors.push(m.text()));
-    await page.addInitScript(() => !sessionStorage.getItem("fresh") && localStorage.setItem("flow-diag:tour", "done"));
+    await page.addInitScript(() => !sessionStorage.getItem("fresh") && (localStorage.setItem("flow-diag:tour", "done"), localStorage.getItem("flow-diag:mode") ?? localStorage.setItem("flow-diag:mode", "technical")));
     await use(page);
     expect(errors).toEqual([]);
   },
@@ -311,6 +311,7 @@ test("changed code: review list, code beside a step, and link repair", async ({ 
   await note.getByRole("button", { name: "Buyer: cancel" }).click();
   await expect(page.locator(".chip-changed")).toBeVisible();
 
+  await page.locator(".health-btn").click();
   await page.locator(".stale-badge").click();
   await page.getByRole("button", { name: "Repair links" }).click();
   await expect(page.locator(".repair-list li")).toHaveCount(4);
@@ -322,4 +323,76 @@ test("changed code: review list, code beside a step, and link repair", async ({ 
   await expect(page.locator(".code-lines .is-cited")).toContainText("def cancel_order");
   const scan = await new AxeBuilder({ page }).withTags(["wcag2a", "wcag2aa", "wcag21aa"]).analyze();
   expect(scan.violations.map((v) => v.id)).toEqual([]);
+});
+
+const SIMPLE: Record<string, string> = {
+  home: "",
+  journey: "view=processes&process=journey-0",
+  "an open step": "view=processes&process=journey-0&node=save",
+  "how it is built": "level=1",
+};
+const simply = async (page: Page, id: string, query = "") => {
+  await page.addInitScript(() => sessionStorage.getItem("chosen") || (localStorage.setItem("flow-diag:mode", "simple"), sessionStorage.setItem("chosen", "1")));
+  await page.goto(`/?project=${id}&${query}`);
+  await page.locator(".role, .read-item, .part").first().waitFor();
+  await page.waitForTimeout(250);
+};
+for (const [name, query] of Object.entries(SIMPLE)) {
+  test(`simple ${name}: no code words, accessible, fits`, async ({ page, id }) => {
+    await simply(page, id, query);
+    if (name === "how it is built") await page.locator(".part").nth(1).click();
+    const text = await page.locator("body").innerText();
+    expect(text.match(/\b(GET|POST|PUT|PATCH|DELETE) \/|\w+\(\)|\b[a-z]+_[a-z_]+\b|\b[A-Z][a-z]+(?:[A-Z][a-z]+)+\.\w+|\.(py|ts|tsx)\b/g)).toBeNull();
+    expect(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth)).toBe(false);
+    const axe = await new AxeBuilder({ page }).withTags(["wcag2a", "wcag2aa", "wcag21aa"]).analyze();
+    expect(axe.violations.map((v) => `${v.id}: ${v.nodes.map((n) => n.target.join(" ")).slice(0, 3).join(" | ")}`)).toEqual([]);
+  });
+}
+
+test("simple is the default; Technical keeps the place and is remembered", async ({ page, id }) => {
+  await simply(page, id, "view=processes&process=journey-0");
+  await page.locator(".read-step").nth(2).click();
+  await expect(page.locator(".read-card")).toBeVisible();
+  const at = new URL(page.url()).searchParams.get("node");
+  expect(at).toBeTruthy();
+  await page.getByRole("button", { name: "Technical", exact: true }).click();
+  await expect(page.locator(".proc-node.is-selected")).toHaveAttribute("data-node", at!);
+  await page.reload();
+  await expect(page.locator('[data-tab="traces"]')).toBeVisible();
+  await page.getByRole("button", { name: "Simple", exact: true }).click();
+  await expect(page.locator(".read-card")).toBeVisible();
+  await expect(page.locator('[data-tab="traces"]')).toHaveCount(0);
+});
+
+test("eight tabs load at once and all get live updates over one connection", async ({ page, id, context, request }) => {
+  await go(page, id);
+  const more = await Promise.all(Array.from({ length: 7 }, () => context.newPage()));
+  await Promise.all(more.map((p) => p.goto(`/?project=${id}`)));
+  await Promise.all(more.map((p) => p.locator(".home").waitFor({ timeout: 10_000 })));
+  await expect.poll(async () => ((await (await request.get("/api/health")).json()) as { viewers: number }).viewers).toBeLessThanOrEqual(2);
+  await expect(more[6]!.locator(".link-state")).toHaveCount(0);
+  // The tab that listens goes away: another takes over.
+  await page.close();
+  await more[0]!.waitForTimeout(500);
+  await expect(more[6]!.locator(".link-state")).toHaveCount(0);
+  await Promise.all(more.map((p) => p.close()));
+});
+
+test("the top bar fits every common window, with the longest status", async ({ page, id }) => {
+  await page.route("**/api/changes/*", async (r) => {
+    const res = await r.fetch();
+    await r.fulfill({ response: res, json: { ...(await res.json()), tracked: false, why: "x" } });
+  });
+  for (const mode of ["technical", "simple"]) {
+    await go(page, id);
+    await page.getByRole("button", { name: mode === "simple" ? "Simple" : "Technical", exact: true }).click();
+    await expect(page.locator(".health-btn")).toContainText("Not checked");
+    // Letters wider than on this computer, as on some Linux systems.
+    for (const font of ["", "Verdana, 'DejaVu Sans', sans-serif"]) for (const width of [1024, 1100, 1280, 1366, 1440, 1510, 1536, 1601, 1700, 1920]) {
+      await page.evaluate((f) => document.documentElement.style.setProperty("--font-sans", f || "system-ui, sans-serif"), font);
+      await page.setViewportSize({ width, height: 800 });
+      const over = await page.evaluate(() => Math.round([...document.querySelectorAll(".topbar > *")].reduce((m, e) => Math.max(m, e.getBoundingClientRect().right), 0) - innerWidth));
+      expect(over, `${mode} at ${width} ${font}`).toBeLessThanOrEqual(0);
+    }
+  }
 });

@@ -4,7 +4,8 @@ import { mkdir, mkdtemp, readFile, rename, rm, symlink, writeFile } from "node:f
 import os from "node:os";
 import path from "node:path";
 import { after, before, describe, it } from "node:test";
-import { blockAt, changesFor, changesSinceMap, markChecked, settle, stampSave } from "../src/changes.js";
+import { changesFor, changesSinceMap, markChecked, settle, stampSave } from "../src/changes.js";
+import { blockAt } from "../src/fingerprint.js";
 import { doctor } from "../src/doctor.js";
 import { movedLine, parseHunks } from "../src/git.js";
 import { isSecretPath, previewCode } from "../src/preview.js";
@@ -182,13 +183,21 @@ describe("what changed since the map", () => {
     m = await markChecked(root, m, ["create"]);
     assert.deepEqual((await settle(root, m)).left, ["cancel"]);
     m = await markChecked(root, m, ["cancel"]);
-    let done = await settle(root, m);
-    assert.deepEqual([done.left, done.settled], [[], false], "uncommitted code does not settle");
-    git(root, "commit", "-qam", "two");
-    done = await settle(root, done.map);
-    assert.equal(done.settled, true);
-    assert.deepEqual(done.map.checked, { at: done.map.checked!.at, commits: { ".": git(root, "rev-parse", "HEAD") } });
+    const done = await settle(root, m);
+    assert.deepEqual([done.left, done.settled], [[], true], "it does not matter that the code is not committed");
+    assert.deepEqual(Object.keys(done.map.checked!.prints!).sort(), ["cancel", "create", "receipt"]);
     assert.ok(validateMap(done.map).ok);
+    const reviewNow = async () => ids((await changesSinceMap(root, done.map)).impact);
+    assert.deepEqual(await reviewNow(), []);
+    git(root, "commit", "-qam", "two");
+    assert.deepEqual(await reviewNow(), [], "committing changes nothing");
+
+    // Only the function that changed, whatever else the file holds. Comments and blank lines do not count.
+    const now = ORDERS.replace("sum(data)", "0").replace("cancelled = True", "cancelled = 1");
+    await put(root, { "orders.py": now.replace("def cancel_order", "# why\n\n    def cancel_order").replace("        order.cancelled", "        # note\n        order.cancelled") });
+    assert.deepEqual(await reviewNow(), []);
+    await put(root, { "orders.py": `# top\n${now.replace("return db.save(total)", "return total")}` });
+    assert.deepEqual(await reviewNow(), ["create"]);
 
     // A change after the check counts again.
     await put(root, { "orders.py": ORDERS });
@@ -199,7 +208,11 @@ describe("what changed since the map", () => {
     await put(root, { "orders.py": ORDERS });
     const c = await changesSinceMap(root, map());
     assert.equal(c.tracked, false);
-    assert.equal((await markChecked(root, map(), ["create"])).checked, undefined);
+    // Fingerprints work without git, once every code path has one.
+    const m = await markChecked(root, map(), ["create", "cancel", "receipt"]);
+    assert.deepEqual(ids((await changesSinceMap(root, m)).impact), []);
+    await put(root, { "orders.py": ORDERS.replace("cancelled = True", "cancelled = 1") });
+    assert.deepEqual(ids((await changesSinceMap(root, m)).impact), ["cancel"]);
   });
 });
 
@@ -218,15 +231,55 @@ describe("link repair", () => {
     assert.equal(m.traces[0]!.steps[0]!.code![0], "orders.py:4", "the given map is not touched");
     assert.equal((await planRepair(root, plan.map)).moves.length, 0);
   });
-  it("without git, moves only to the one definition", async () => {
+  it("without proof, only suggests a new place", async () => {
     const root = path.join(tmp, "nogit");
     await put(root, { "orders.py": far + ORDERS });
     const plan = await planRepair(root, map());
-    assert.deepEqual(plan.map.traces.map((t) => t.steps[0]!.code![0]), ["orders.py:64", "orders.py:68", "orders.py:73"]);
-    await put(root, { "orders.py": `${far}${ORDERS}\n\ndef send_receipt(x):\n    pass\n` });
-    const two = await planRepair(root, map());
-    assert.equal(two.map.traces[2]!.steps[0]!.code![0], "orders.py:13", "two definitions: left alone");
-    assert.ok(two.review.some((r) => r.where.startsWith("trace receipt")));
+    assert.deepEqual([plan.moves.length, plan.map.traces[0]!.steps[0]!.code![0]], [0, "orders.py:4"]);
+    assert.ok(plan.review.some((r) => r.where.startsWith("trace receipt") && r.suggestion === "orders.py:73"));
+  });
+  it("with a fingerprint, finds the very same function again, without git", async () => {
+    const root = path.join(tmp, "prints");
+    await put(root, { "orders.py": ORDERS });
+    const m = await markChecked(root, map(), ["create", "cancel", "receipt"]);
+    // Another function with the same name, and the code further down.
+    await put(root, { "orders.py": `def send_receipt(x):\n    pass\n\n\n${far}${ORDERS}` });
+    const plan = await planRepair(root, m);
+    assert.deepEqual(plan.map.traces.map((t) => t.steps[0]!.code![0]), ["orders.py:68", "orders.py:72", "orders.py:77"]);
+    assert.equal((await planRepair(root, plan.map)).moves.length, 0, "a second run has nothing to do");
+  });
+
+  // The faults found on a real project with 1.0.0-rc.2.
+  const LONG = `class Desk:\n    def first(self):\n        return 1\n\n${Array.from({ length: 50 }, (_, i) => `    def filler_${i}(self):\n        return ${i}\n`).join("\n")}\n    def stats(self):\n        return 2\n\n    def _tag(self):\n        return 3\n`;
+  const at = (text: string) => LONG.split("\n").findIndex((l) => l.includes(text)) + 1;
+  const cite = (action: string, code: string[]): FlowMap => {
+    const m = map();
+    m.traces = [{ ...m.traces[0]!, steps: [{ ...m.traces[0]!.steps[0]!, action, code }, { ...m.traces[0]!.steps[1]!, action: "saves", code: ["desk.py:1"] }] }];
+    m.processes = [];
+    return m;
+  };
+  it("accepts a method far below its class heading", async () => {
+    const root = await repo({ "desk.py": LONG, "lib/a.py": "" });
+    const plan = await planRepair(root, dated(cite("Desk aggregates the counters", [`desk.py:${at("return 2")}`])));
+    assert.deepEqual([plan.moves, plan.review], [[], []]);
+  });
+  it("keeps two places in one step apart", async () => {
+    const root = await repo({ "desk.py": LONG, "lib/a.py": "" });
+    // "first()" is one plain word; "_tag" is defined once, elsewhere.
+    const m = dated(cite("first() reads it; afterwards _tag updates it", ["desk.py:3", `desk.py:${at("def _tag")}`]));
+    await put(root, { "desk.py": `# new\n${LONG}` });
+    const plan = await planRepair(root, m);
+    assert.equal(new Set(plan.map.traces[0]!.steps[0]!.code).size, 2);
+    assert.ok(plan.moves.every((x) => x.from !== x.to));
+  });
+  it("never moves a link to a line the step already names, or to where it is", async () => {
+    const root = await repo({ "desk.py": LONG, "lib/a.py": "" });
+    const m = dated(cite("send_mail then _tag", ["desk.py:3", `desk.py:${at("def _tag")}`]));
+    git(root, "commit", "-q", "--allow-empty", "-m", "x");
+    await put(root, { "desk.py": LONG.replace("return 1", "return 11") });
+    const plan = await planRepair(root, m);
+    assert.deepEqual(plan.moves, []);
+    assert.equal(plan.map, m);
   });
   it("follows a renamed file", async () => {
     const root = await repo({ "orders.py": ORDERS, "lib/a.py": "" });

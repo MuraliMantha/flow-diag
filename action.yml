@@ -11,8 +11,8 @@ inputs:
     description: Compare with this commit. Default, the commit the pull request branches from.
     default: ""
   version:
-    description: flow-diag version from npm
-    default: "next"
+    description: flow-diag version from npm. Fixed, so a new release never changes your checks by surprise.
+    default: "1.0.0-rc.3"
   comment:
     description: "'true' to comment on the pull request (needs pull-requests: write). The result is always in the job summary."
     default: "true"

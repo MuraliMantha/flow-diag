@@ -9,6 +9,7 @@ import {
   OpError,
   saveArchitecture,
   saveInventory,
+  savePlain,
   saveProcess,
   saveTrace,
   type Change,
@@ -16,6 +17,8 @@ import {
 import { mermaidFor, writeMarkdownExport } from "./export.js";
 import { changesFor, changesSinceMap, markChecked, settle, stampSave } from "./changes.js";
 import { checkRefs, planRepair } from "./refs.js";
+import { health } from "./shared/health.js";
+import { plainCoverage, plainTodo } from "./shared/plain.js";
 import { mapChecklist } from "./shared/checklist.js";
 import { explain, explainText } from "./shared/explain.js";
 import { impactHeadline, impactText } from "./shared/impact.js";
@@ -33,7 +36,7 @@ import {
   type FlowMap,
 } from "./shared/schema.js";
 import { PHASES, status } from "./status.js";
-import { readMap, registerProject, resolveProjectRoot, writeMap } from "./store.js";
+import { MapChangedError, readMap, registerProject, resolveProjectRoot, withMap, writeMap } from "./store.js";
 import { PRODUCT, VERSION } from "./version.js";
 import { buildViewerLink, ensureViewer, openBrowser, resolvePort, sendFocus } from "./viewer.js";
 
@@ -69,6 +72,20 @@ async function guarded(work: () => Promise<ToolResult>): Promise<ToolResult> {
     if (err instanceof OpError) return text(`Not saved. Fix these and try again:\n${list(err.errors)}`, true);
     return text(`Error: ${(err as Error).message}`, true);
   }
+}
+
+/** Read, change and save as one step. If something else saved in between, start again from the new file. */
+async function saving(projectDir: string | undefined, work: (root: string) => Promise<ToolResult>): Promise<ToolResult> {
+  const root = await resolveProjectRoot(projectDir);
+  return withMap(root, async () => {
+    for (let left = 4; ; left--) {
+      try {
+        return await work(root);
+      } catch (err) {
+        if (!(err instanceof MapChangedError) || left === 0) throw err;
+      }
+    }
+  });
 }
 
 /** An empty map for the first write of a new project. */
@@ -108,7 +125,7 @@ export async function runMcpServer(): Promise<void> {
     edit: (map: FlowMap) => Change,
     opts: { allowNew?: boolean; mark?: string[]; project?: { name: string; description?: string; repoUrl?: string } } = {},
   ): Promise<ToolResult> {
-    const root = await resolveProjectRoot(projectDir);
+    return saving(projectDir, async (root) => {
     const current = await readMap(root);
     if (current.status === "invalid") {
       return text(`The map at ${current.file} is invalid, so nothing can be added to it yet. Errors:\n${list(current.errors)}`, true);
@@ -120,7 +137,7 @@ export async function runMcpServer(): Promise<void> {
     if (opts.project) base = { ...base, project: { ...base.project, ...opts.project } };
     const change = edit(base);
     const stamped = await stampSave(root, current.status === "ok" ? current.map : null, change.map, opts.mark);
-    const result = await writeMap(root, stamped, generator());
+    const result = await writeMap(root, stamped, generator(), current);
     if (!result.ok) return text(`Not saved. Fix these and try again:\n${list(result.errors)}`, true);
     await registerProject(root, result.map.project.name);
 
@@ -134,15 +151,16 @@ export async function runMcpServer(): Promise<void> {
     lines.push(describeMap(result.map));
     lines.push(`Next: ${s.next}`);
     return text(lines.join("\n"));
+    });
   }
 
   /** The project and its map, or a readable error. */
-  async function loaded(projectDir: string | undefined): Promise<{ root: string; map: FlowMap }> {
+  async function loaded(projectDir: string | undefined) {
     const root = await resolveProjectRoot(projectDir);
     const current = await readMap(root);
     if (current.status === "missing") throw new Error("There is no map yet. Start with get_status.");
     if (current.status === "invalid") throw new Error(`The map at ${current.file} is invalid:\n${list(current.errors)}`);
-    return { root, map: current.map };
+    return { root, map: current.map, current };
   }
 
   // --- read ----------------------------------------------------------------
@@ -193,7 +211,13 @@ export async function runMcpServer(): Promise<void> {
         if (refs.noSource) out.push(`
 None of the ${refs.checked} code references exist under this project directory; check project_dir.`);
         else if (refs.stale.length) out.push(`\nStale code references (${refs.stale.length} of ${refs.checked}); run check_refs for the full list.`);
+        const plain = plainCoverage(map);
+        if (map.processes.length) out.push(`\nPlain words for readers who do not code: ${plain.percent}% written (journey boxes ${plain.boxes.done}/${plain.boxes.total}, code steps ${plain.steps.done}/${plain.steps.total}, parts ${plain.parts.done}/${plain.parts.total}).${plain.percent < 100 ? " Write the rest with get_plain_todo and save_plain." : ""}`);
         const changes = await changesSinceMap(root, map).catch(() => null);
+        if (changes) {
+          const h = health(changes, refs);
+          out.push(`\nMap status: ${h.text}. ${h.detail}`);
+        }
         if (changes?.tracked) {
           const review = changes.impact.traces.filter((t) => t.reach === "lines");
           if (review.length) out.push(`\nCode changed since the map was checked. ${impactHeadline(changes.impact)}\nTraces to re-read (${review.length}); then save_trace, or mark_checked if they are still right:\n${list(review.map((t) => `${t.id}: steps ${t.steps.filter((x) => x.reach === "lines").map((x) => x.n).join(", ")}`), 60)}`);
@@ -312,6 +336,48 @@ None of the ${refs.checked} code references exist under this project directory; 
   );
 
   server.registerTool(
+    "get_plain_todo",
+    {
+      title: "What still needs plain words",
+      description:
+        "Lists what has no text yet for readers who do not code, with the facts needed to write it: first the project and its parts, then one business area at a time. Write it with save_plain and call this again until nothing is left.",
+      inputSchema: { project_dir: projectDirArg, area: z.string().optional().describe("Only this business area (domain id)."), limit: z.number().int().min(1).max(200).optional().describe("Most items in one answer. Default 60.") },
+      annotations: { readOnlyHint: true, openWorldHint: false },
+    },
+    ({ project_dir, area, limit }) =>
+      guarded(async () => {
+        const { map } = await loaded(project_dir);
+        const todo = plainTodo(map, area, limit ?? 60);
+        const c = plainCoverage(map);
+        if (!todo.left) return text(`Everything has plain words (${c.percent}%).`);
+        if (!Object.keys(todo.work).length) return text(`Nothing left in '${area}'. Left elsewhere: ${todo.left}. Areas: ${todo.areas.map((a) => `${a.area} ${a.left}`).join(", ")}`);
+        return text(`${c.percent}% written, ${todo.left} left. Areas: ${todo.areas.map((a) => `${a.area} ${a.left}`).join(", ")}\n\n${JSON.stringify(todo.work)}`);
+      }),
+  );
+
+  const line = (max: number) => z.string().trim().min(1).max(max);
+  server.registerTool(
+    "save_plain",
+    {
+      title: "Save plain words",
+      description:
+        "Save text for readers who do not code; nothing else in the map changes. Short everyday sentences (up to 20 words): who does what, and what happens next. No code names, addresses or technology names (rejected), no jargon such as endpoint, payload, webhook, queue, cache, token (warned). Say only what the map or the code says; never invent a reason. importance: 1 core to the business, 2 normal, 3 upkeep.",
+      inputSchema: {
+        project_dir: projectDirArg,
+        project: z.object({ plain: line(400).optional(), glossary: z.array(z.object({ word: line(40), meaning: line(200) })).max(60).optional() }).optional(),
+        parts: z.array(z.object({ id: line(60), plainName: line(48).optional(), plain: line(240).optional() })).max(100).optional().describe("Containers and actors, by id."),
+        domains: z.array(z.object({ id: line(60), plain: line(240) })).max(40).optional(),
+        importance: z.array(z.object({ process: line(80), importance: z.number().int().min(1).max(3) })).max(200).optional(),
+        nodes: z.array(z.object({ process: line(80), node: line(80), label: line(140).optional().describe("Only to replace a label that is hard to read."), detail: line(240).optional(), why: line(200).optional() })).max(200).optional().describe("Boxes of a journey."),
+        steps: z.array(z.object({ trace: line(80), step: z.number().int().min(1), plain: line(240) })).max(200).optional().describe("Steps of a code path; step is 1-based."),
+        entries: z.array(z.object({ kind: entryRefSchema.shape.kind, name: line(160), plain: line(240) })).max(200).optional(),
+      },
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+    },
+    ({ project_dir, ...input }) => guarded(() => write(project_dir, (map) => savePlain(map, input))),
+  );
+
+  server.registerTool(
     "ignore_entries",
     {
       title: "Ignore entry points",
@@ -415,23 +481,23 @@ None of the ${refs.checked} code references exist under this project directory; 
     {
       title: "Repair outdated code links",
       description:
-        "Move outdated code links to where the code is now, only when the new place is certain (git shows the line moved, or the name is defined exactly once in the file). Lists the rest for review. dry_run: true shows the moves without saving.",
+        "Move outdated code links to where the code is now, only when it is certain that the same code moved (the function was seen there before, or git shows where the line went). Everything else is listed for review, with a suggestion. dry_run: true shows the moves without saving.",
       inputSchema: { project_dir: projectDirArg, dry_run: z.boolean().optional() },
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     },
     ({ project_dir, dry_run }) =>
-      guarded(async () => {
-        const { root, map } = await loaded(project_dir);
+      guarded(() => saving(project_dir, async () => {
+        const { root, map, current } = await loaded(project_dir);
         const plan = await planRepair(root, map);
         const out = [`${dry_run ? "Can move" : "Moved"} ${plan.moves.length} link${plan.moves.length === 1 ? "" : "s"}; ${plan.review.length} need a look.`];
         if (plan.moves.length) out.push(list(plan.moves.map((m) => `${m.where}: ${m.from} -> ${m.to} (${m.why})`), 60));
         if (plan.review.length) out.push(`Need a look:\n${list(plan.review.map((s) => `${s.where}: ${s.ref}: ${s.problem}`), 60)}`);
         if (!dry_run && plan.moves.length) {
-          const result = await writeMap(root, await stampSave(root, map, plan.map), generator());
+          const result = await writeMap(root, await stampSave(root, map, plan.map), generator(), current);
           if (!result.ok) return text(`Not saved:\n${list(result.errors)}`, true);
         }
         return text(out.join("\n\n"));
-      }),
+      })),
   );
 
   server.registerTool(
@@ -439,23 +505,23 @@ None of the ${refs.checked} code references exist under this project directory; 
     {
       title: "Mark code paths as checked",
       description:
-        "Say that you re-read the code of these traces and they are still right, so they stop being listed for review. Only for traces whose code you actually read. save_trace does this by itself. Call it without traces at the end of a refresh: when nothing is left to review and the code is committed, the map counts as current from here on.",
+        "Say that you re-read the code of these traces and they are still right, so they stop being listed for review. Only for traces whose code you actually read. save_trace does this by itself. Call it without traces at the end of a refresh: when nothing is left to review, the map counts as up to date, committed or not.",
       inputSchema: { project_dir: projectDirArg, traces: z.array(z.string()).max(500).optional() },
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     },
     ({ project_dir, traces }) =>
-      guarded(async () => {
-        const { root, map } = await loaded(project_dir);
+      guarded(() => saving(project_dir, async () => {
+        const { root, map, current } = await loaded(project_dir);
         const ids = traces ?? [];
         const missing = ids.filter((id) => !map.traces.some((t) => t.id === id));
         if (missing.length) return text(`Unknown trace: ${missing.join(", ")}`, true);
         const marked = await markChecked(root, map, ids);
         if (!marked.checked) return text("This project is not in git, so there is nothing to mark.");
         const done = await settle(root, marked);
-        const result = await writeMap(root, done.map, generator());
+        const result = await writeMap(root, done.map, generator(), current);
         if (!result.ok) return text(`Not saved:\n${list(result.errors)}`, true);
-        return text(done.left.length ? `${done.left.length} still to review: ${done.left.slice(0, 40).join(", ")}` : done.settled ? "The map is up to date with the current commit." : "Nothing left to review. Once the code is committed, call mark_checked again to count from that commit.");
-      }),
+        return text(done.left.length ? `${done.left.length} still to review: ${done.left.slice(0, 40).join(", ")}` : "Nothing left to review. The map is up to date with the code.");
+      })),
   );
 
   server.registerTool(

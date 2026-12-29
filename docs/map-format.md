@@ -133,6 +133,7 @@ Each step is one hop between two boxes:
 | `confidence` | yes | `verified`: the agent read the code (needs `code`). `likely`: inferred (no `code`). |
 | `condition` | no | e.g. `only on a cache miss`. |
 | `returns` | no | What comes back: `201 + order id`, `302 to Stripe`. |
+| `plain` | no | The step for readers who do not code (see **Plain words**). |
 
 ## `processes`
 
@@ -160,6 +161,8 @@ Each node:
 | `next` | depends | `start`, `step`, `wait`: `["node-id"]`. `decision`: two or more `{ "when": "Paid", "to": "node-id" }`. Not on `end` or `failure`. |
 | `implementedBy` | no | `[{ "trace": "checkout", "steps": [2, 3] }]`, steps 1-based. |
 | `sla` | no | e.g. `within 24 hours`. |
+| `detail` | no | What happens here, in everyday words. |
+| `why` | no | Why it is done, if the code or docs say so. |
 
 A process has exactly one `start`, at least one `end`, and every node is reachable from the start.
 
@@ -197,3 +200,19 @@ A process has exactly one `start`, at least one `end`, and every node is reachab
 ## Format v1
 
 Maps written by flow-diag 0.x (`schemaVersion: 1`) are read and upgraded in memory automatically; the first save writes them as v2. Nothing is lost: v1 modules become containers or modules in placeholder domains (`ungrouped`, `platform`), flows become traces with every step as `call`, and inventory coverage moves onto the traces. `get_status` then lists what the agent should improve. To upgrade a file without an agent, run `flow-diag migrate` (it keeps a `.v1.json` backup).
+
+## Plain words
+
+Optional text for the Simple view. A map without it stays valid; the viewer then shows simple standard sentences.
+
+| Where | Fields |
+| --- | --- |
+| `project` | `plain` (what the app is), `glossary` (`[{ word, meaning }]`) |
+| `actors`, `containers` | `plainName` (up to 5 words), `plain` |
+| `domains`, `inventory`, trace steps | `plain` |
+| process nodes | `detail`, `why` |
+| `processes` | `importance`: 1 core to the business, 2 normal, 3 upkeep |
+
+A map with code names, addresses or file paths in these fields is rejected. `save_plain` also warns about jargon and long sentences.
+
+`checked` is written by flow-diag itself: what the code looked like when each code path was last checked. Do not edit it.

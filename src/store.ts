@@ -1,7 +1,9 @@
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { gunzipSync, gzipSync } from "node:zlib";
+import { retryBusy, withLock } from "./lock.js";
 import { nameErrors } from "./shared/errors.js";
 import { migrateV1, type MigrationReport } from "./shared/migrate.js";
 import { SCHEMA_VERSION, validateMap, type FlowMap, type ValidationResult } from "./shared/schema.js";
@@ -109,7 +111,7 @@ export async function readMap(projectRoot: string): Promise<ReadResult> {
   let text: string;
   let modifiedAt: string;
   try {
-    const [content, stat] = await Promise.all([fs.readFile(file, "utf8"), fs.stat(file)]);
+    const [content, stat] = await retryBusy(() => Promise.all([fs.readFile(file, "utf8"), fs.stat(file)]));
     text = content;
     modifiedAt = stat.mtime.toISOString();
   } catch (err) {
@@ -130,24 +132,92 @@ export async function readMap(projectRoot: string): Promise<ReadResult> {
 /** Write a file so readers never see a half-written version. */
 async function writeAtomic(file: string, content: string): Promise<void> {
   await fs.mkdir(path.dirname(file), { recursive: true });
-  const tmp = `${file}.${process.pid}.${Date.now()}.tmp`;
+  const tmp = `${file}.${process.pid}.${randomUUID().slice(0, 8)}.tmp`;
   await fs.writeFile(tmp, content, "utf8");
   try {
-    await fs.rename(tmp, file);
+    await retryBusy(() => fs.rename(tmp, file));
   } catch (err) {
     await fs.rm(tmp, { force: true });
     throw err;
   }
 }
 
+// --- one writer at a time, and a way back ------------------------------------------
+
+/** Files that belong to this computer only: earlier versions of the map. Never committed. */
+const localDir = (root: string) => path.join(root, MAP_DIR, "local");
+const backupDir = (root: string) => path.join(localDir(root), "backups");
+const KEEP = 20;
+
+async function ensureLocal(root: string): Promise<void> {
+  await fs.mkdir(backupDir(root), { recursive: true });
+  await fs.writeFile(path.join(localDir(root), ".gitignore"), "*\n", { flag: "wx" }).catch(() => {});
+}
+
 /**
- * Validate and save a map. Stamps `generatedAt`. Returns the validation
+ * Everything that reads the map, changes it and saves it goes through here,
+ * so two agents never overwrite each other's work.
+ */
+export async function withMap<T>(projectRoot: string, work: () => Promise<T>): Promise<T> {
+  return withLock(path.join(homeDir(), "locks", `${projectId(projectRoot)}.lock`), work);
+}
+
+export interface Backup {
+  file: string;
+  /** When this version was replaced. */
+  at: string;
+}
+
+export async function listBackups(projectRoot: string): Promise<Backup[]> {
+  const names = await fs.readdir(backupDir(projectRoot)).catch(() => [] as string[]);
+  return names
+    .filter((n) => /^\d+-[0-9a-f]+\.json\.gz$/.test(n))
+    .sort((a, b) => Number(b.split("-")[0]) - Number(a.split("-")[0]))
+    .map((n) => ({ file: path.join(backupDir(projectRoot), n), at: new Date(Number(n.split("-")[0])).toISOString() }));
+}
+
+/** Keep the version that is about to be replaced: the last 20, and the last one of each of the past 7 days. */
+async function backup(projectRoot: string): Promise<void> {
+  const text = await fs.readFile(mapPath(projectRoot)).catch(() => null);
+  if (!text) return;
+  await ensureLocal(projectRoot);
+  await fs.writeFile(path.join(backupDir(projectRoot), `${Date.now()}-${randomUUID().slice(0, 6)}.json.gz`), gzipSync(text, { level: 1 }));
+  const days = new Set<string>();
+  const old = Date.now() - 7 * 86_400_000;
+  for (const [i, b] of (await listBackups(projectRoot)).entries()) {
+    const day = b.at.slice(0, 10);
+    const keep = i < KEEP || (!days.has(day) && Date.parse(b.at) > old);
+    days.add(day);
+    if (!keep) await fs.rm(b.file, { force: true }).catch(() => {});
+  }
+}
+
+/** Put an earlier version back. The current one becomes the newest backup, so this can be undone too. */
+export async function restoreBackup(projectRoot: string, from: Backup): Promise<void> {
+  await withMap(projectRoot, async () => {
+    const text = gunzipSync(await fs.readFile(from.file)).toString("utf8");
+    await backup(projectRoot);
+    await writeAtomic(mapPath(projectRoot), text);
+  });
+}
+
+/** Thrown when the file changed between reading and saving, by something that does not take the lock. */
+export class MapChangedError extends Error {
+  constructor() {
+    super("The map was changed by someone else in the meantime.");
+  }
+}
+
+/**
+ * Validate and save a map. Call it inside `withMap`. Stamps `generatedAt`. Returns the validation
  * result so callers can hand precise errors back to the agent.
  */
 export async function writeMap(
   projectRoot: string,
   input: unknown,
   generator?: string,
+  /** The map this edit started from. */
+  expect?: ReadResult,
 ): Promise<ValidationResult & { file: string; changed?: boolean }> {
   const file = mapPath(projectRoot);
   const withVersion =
@@ -157,8 +227,12 @@ export async function writeMap(
   const result = validateMap(withVersion);
   if (!result.ok) return { ok: false, errors: nameErrors(withVersion, result.errors), file };
 
+  const seen = (r: ReadResult | null) => (r?.status === "ok" ? serialiseMap(r.map) : r?.status);
+  const onDisk = expect ? await readMap(projectRoot) : null;
+  if (expect && seen(onDisk) !== seen(expect)) throw new MapChangedError();
+
   // An identical save leaves the file alone, so maps diff cleanly in git.
-  const current = await readMap(projectRoot).catch(() => null);
+  const current = onDisk ?? (await readMap(projectRoot).catch(() => null));
   if (current?.status === "ok" && !current.migrated && contentKey(current.map) === contentKey(result.map)) {
     return { ok: true, map: current.map, file, changed: false };
   }
@@ -168,6 +242,7 @@ export async function writeMap(
     generatedAt: new Date().toISOString(),
     ...(generator ? { generator } : {}),
   };
+  await backup(projectRoot);
   await writeAtomic(file, serialiseMap(map));
   return { ok: true, map, file, changed: true };
 }
@@ -181,7 +256,7 @@ export interface ProjectEntry {
 
 export async function listProjects(): Promise<ProjectEntry[]> {
   try {
-    const raw = JSON.parse(await fs.readFile(registryPath(), "utf8")) as unknown;
+    const raw = JSON.parse(await retryBusy(() => fs.readFile(registryPath(), "utf8"))) as unknown;
     if (!Array.isArray(raw)) return [];
     return raw.filter(
       (p): p is ProjectEntry =>
@@ -196,6 +271,9 @@ export async function listProjects(): Promise<ProjectEntry[]> {
 export async function registerProject(root: string, name?: string): Promise<ProjectEntry> {
   const normalised = normaliseRoot(root);
   const id = projectId(normalised);
+  const known = (await listProjects()).find((p) => p.id === id);
+  if (known && (!name?.trim() || known.name === name.trim())) return known;
+  return withLock(path.join(homeDir(), "projects.lock"), async () => {
   const projects = await listProjects();
   const existing = projects.find((p) => p.id === id);
   const entry: ProjectEntry = {
@@ -208,12 +286,15 @@ export async function registerProject(root: string, name?: string): Promise<Proj
   const next = [...projects.filter((p) => p.id !== id), entry].sort((a, b) => a.name.localeCompare(b.name));
   await writeAtomic(registryPath(), `${JSON.stringify(next, null, 2)}\n`);
   return entry;
+  });
 }
 
 export async function forgetProject(id: string): Promise<boolean> {
+  return withLock(path.join(homeDir(), "projects.lock"), async () => {
   const projects = await listProjects();
   const next = projects.filter((p) => p.id !== id);
   if (next.length === projects.length) return false;
   await writeAtomic(registryPath(), `${JSON.stringify(next, null, 2)}\n`);
   return true;
+  });
 }

@@ -7,6 +7,7 @@ import {
   listProjects,
   mapPath,
   readMap,
+  withMap,
   writeMap,
   registerProject,
   resolveProjectRoot,
@@ -322,19 +323,22 @@ export async function startServer(options: ServerOptions): Promise<ViewerServer>
       }
       const project = await findProject(parts[2]!);
       const body = method === "POST" ? ((await readJson(req)) as Record<string, unknown>) : {};
+      const answer = async () => {
       const result = await readMap(project.root);
       if (result.status !== "ok") throw new HttpError(409, "The map is missing or invalid");
       const plan = await planRepair(project.root, result.map);
       if (method === "POST") {
         // Save only what the reader was shown.
         if (body.modifiedAt !== result.modifiedAt || body.count !== plan.moves.length) throw new HttpError(409, "The map or the code changed in the meantime. Look at the list again.");
-        const saved = await writeMap(project.root, await stampSave(project.root, result.map, plan.map), `${PRODUCT} ${VERSION} refresh`);
+        const saved = await writeMap(project.root, await stampSave(project.root, result.map, plan.map), `${PRODUCT} ${VERSION} refresh`, result);
         if (!saved.ok) throw new HttpError(422, saved.errors.slice(0, 5).join("; "));
         refsCache.delete(project.id);
         changesCache.delete(project.id);
         broadcast("map", { projectId: project.id });
       }
       send(res, 200, { modifiedAt: result.modifiedAt, moves: plan.moves, review: plan.review.length });
+      };
+      await (method === "POST" ? withMap(project.root, answer) : answer());
       return;
     }
 

@@ -17,6 +17,8 @@ interface Props {
   /** Show every way it can fail, or fold them behind "+2 ways this can fail". */
   showFailures: boolean;
   fitKey: string;
+  /** Simple view: no word about code. */
+  plain?: boolean;
 }
 
 const TYPE_NAME: Record<LaneNode["type"], string> = {
@@ -28,7 +30,7 @@ const TYPE_NAME: Record<LaneNode["type"], string> = {
   failure: "Failure",
 };
 
-export function ProcessView({ map, process, selected, path, onSelect, showFailures, fitKey }: Props) {
+export function ProcessView({ map, process, selected, path, onSelect, showFailures, fitKey, plain }: Props) {
   const [opened, setOpened] = useState<ReadonlySet<string>>(new Set());
   useEffect(() => setOpened(new Set()), [process.id, showFailures]);
   const lay = useMemo(() => {
@@ -131,16 +133,16 @@ export function ProcessView({ map, process, selected, path, onSelect, showFailur
 
               <div className={`proc-heads${scrollTop > 0 ? " is-stuck" : ""}`} style={{ width: lay.width, height: lay.headerHeight, transform: `translateY(${scrollTop / pz.zoom}px)` }}>
                 {lay.lanes.map((l, i) => (
-                  <div key={l.id} className={`proc-lane-head${i % 2 ? " is-odd" : ""}`} style={{ width: l.width }} title={l.name}>
+                  <div key={l.id} className={`proc-lane-head${i % 2 ? " is-odd" : ""}`} style={{ width: l.width }} title={plain && l.id === "system" ? "The app" : l.name}>
                     <KindIcon name={l.id === "system" ? "system" : l.kind === "external" ? "actor-external" : l.kind === "system" ? "scheduler" : "person"} size={16} />
-                    <span>{l.name}</span>
+                    <span>{plain && l.id === "system" ? "The app" : l.name}</span>
                   </div>
                 ))}
               </div>
 
               {lay.nodes.map((n) => {
                 const node = byId.get(n.id)!;
-                const impl = node.implementedBy?.length ?? 0;
+                const impl = plain ? 0 : node.implementedBy?.length ?? 0;
                 return (
                   <button
                     key={n.id}

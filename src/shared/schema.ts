@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { codeInPlain } from "./plain.js";
 import {
   ACTOR_KINDS,
   COMPONENT_KINDS,
@@ -73,6 +74,8 @@ export const actorSchema = z.object({
     .enum(ACTOR_KINDS)
     .describe("person = a human role; system = a scheduler or cron; external = a third party that calls in (e.g. Stripe webhooks)."),
   summary: text(300).describe("Who they are, in one line."),
+  plainName: text(48).optional().describe("Up to 5 plain words, no technology names: 'Main server', 'Background jobs: email'."),
+  plain: text(240).optional().describe("One short sentence for a reader who does not code. No code names, addresses or technology names."),
 });
 
 export const containerSchema = z.object({
@@ -84,6 +87,8 @@ export const containerSchema = z.object({
   summary: text(600),
   paths: z.array(codeRef).max(20).optional(),
   external: z.boolean().optional().describe("True for third-party systems. Implied by kind 'external'."),
+  plainName: text(48).optional().describe("Up to 5 plain words, no technology names: 'Main server', 'Background jobs: email'."),
+  plain: text(240).optional().describe("One short sentence for a reader who does not code. No code names, addresses or technology names."),
 });
 
 export const domainSchema = z.object({
@@ -92,6 +97,7 @@ export const domainSchema = z.object({
   summary: text(600).describe("What it covers, and why its modules were grouped together."),
   containers: z.array(idSchema).min(1).max(30).describe("Containers this domain's code runs in."),
   owner: z.string().trim().max(60).optional(),
+  plain: text(240).optional().describe("One short sentence for a reader who does not code. No code names, addresses or technology names."),
 });
 
 export const componentSchema = z.object({
@@ -141,6 +147,7 @@ export const inventoryEntrySchema = z.object({
     .object({ reason: text(120) })
     .optional()
     .describe("Counts as covered without a trace, e.g. { reason: 'health check' }."),
+  plain: text(240).optional().describe("One short sentence for a reader who does not code. No code names, addresses or technology names."),
 });
 
 /** Inventory entries are identified by kind + name (case-insensitive). */
@@ -159,6 +166,7 @@ export const traceStepSchema = z.object({
   confidence: z.enum(CONFIDENCE).describe("verified = code read (needs code); likely = inferred (no code)."),
   condition: z.string().trim().max(160).optional().describe("e.g. 'only when mode=payment'."),
   returns: z.string().trim().max(160).optional().describe("What comes back, e.g. '302 redirect to Stripe'."),
+  plain: text(240).optional().describe("This step in one short sentence for a reader who does not code: 'The server checks that this admin may see users, then sends the list.'"),
 });
 
 export const traceSchema = z.object({
@@ -189,6 +197,8 @@ export const processNodeSchema = z.object({
     .optional()
     .describe("Technical steps (1-based) that carry this node out."),
   sla: z.string().trim().max(80).optional(),
+  detail: text(240).optional().describe("What happens here, in one or two short plain sentences: 'Only people in the admin's own company are shown.'"),
+  why: text(200).optional().describe("Why it is done, in plain words, if the code or docs say so: 'Stops one company seeing another's staff.'"),
 });
 
 export const processSchema = z.object({
@@ -202,6 +212,7 @@ export const processSchema = z.object({
   nodes: z.array(processNodeSchema).min(2).max(LIMITS.processNodes),
   traces: z.array(idSchema).max(20).optional(),
   rules: z.array(text(240)).max(20).optional(),
+  importance: z.number().int().min(1).max(3).optional().describe("1 = core to the business (sign up, pay, use the product), 2 = normal, 3 = upkeep."),
 });
 
 // --- the whole map ---------------------------------------------------------------
@@ -212,6 +223,8 @@ export const mapShape = z.object({
     name: text(80),
     description: z.string().trim().max(400).optional(),
     repoUrl: z.string().trim().url().max(300).optional(),
+    plain: text(400).optional().describe("What the app is, for someone who has never seen it: who uses it and what for. No technology."),
+    glossary: z.array(z.object({ word: text(40), meaning: text(200) })).max(60).optional().describe("The project's own words, explained."),
   }),
   actors: z.array(actorSchema).max(LIMITS.actors).default([]),
   containers: z.array(containerSchema).max(LIMITS.containers).default([]),
@@ -226,6 +239,7 @@ export const mapShape = z.object({
       at: z.string().max(40),
       commits: z.record(z.string().max(300), z.string().regex(/^[0-9a-f]{7,64}$/)),
       traces: z.record(idSchema, z.string().max(40)).optional(),
+      prints: z.record(idSchema, z.string().regex(/^(?:[0-9a-f-]{16})*$/).max(16 * 10 * LIMITS.traceSteps)).optional().describe("Per code path: a fingerprint of the code behind each of its links, from when it was last checked."),
     })
     .optional()
     .describe("Written by the tools: the commit(s) the map was last checked against, and code paths re-checked since."),
@@ -411,7 +425,30 @@ export function crossReferenceErrors(map: FlowMap): string[] {
     errors.push(...processGraphErrors(p, at, actorIds, traceIds));
   });
 
+  for (const [where, value] of plainTexts(map)) {
+    const code = codeInPlain(value);
+    if (code) errors.push(`${where}: '${value}' contains ${code}; this text is for readers who do not code, so say what happens in everyday words`);
+  }
   return errors;
+}
+
+/** Every text written for readers who do not code, with its place. */
+export function* plainTexts(map: FlowMap): Generator<[where: string, text: string, kind: "name" | "text"]> {
+  if (map.project.plain) yield ["project.plain", map.project.plain, "text"];
+  for (const [i, g] of (map.project.glossary ?? []).entries()) yield [`project.glossary[${i}].meaning`, g.meaning, "text"];
+  for (const key of ["actors", "containers"] as const)
+    for (const [i, x] of map[key].entries()) {
+      if (x.plainName) yield [`${key}[${i}].plainName`, x.plainName, "name"];
+      if (x.plain) yield [`${key}[${i}].plain`, x.plain, "text"];
+    }
+  for (const [i, d] of map.domains.entries()) if (d.plain) yield [`domains[${i}].plain`, d.plain, "text"];
+  for (const [i, e] of map.inventory.entries()) if (e.plain) yield [`inventory[${i}].plain`, e.plain, "text"];
+  for (const [i, t] of map.traces.entries()) for (const [j, s] of t.steps.entries()) if (s.plain) yield [`traces[${i}].steps[${j}].plain`, s.plain, "text"];
+  for (const [i, p] of map.processes.entries())
+    for (const [j, n] of p.nodes.entries()) {
+      if (n.detail) yield [`processes[${i}].nodes[${j}].detail`, n.detail, "text"];
+      if (n.why) yield [`processes[${i}].nodes[${j}].why`, n.why, "text"];
+    }
 }
 
 function suggestDomainByPath(map: FlowMap, m: { id: string; paths?: string[] }): string[] {

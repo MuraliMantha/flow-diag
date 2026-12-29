@@ -139,6 +139,8 @@ export function lint(map: FlowMap): string[] {
   if (map.modules.length >= 10 && realDomains > 0 && (realDomains < 7 || realDomains > 15)) {
     warnings.push(`${realDomains} domains; 7-15 is easiest to read for a project with ${map.modules.length} modules`);
   }
+  const twice = map.traces.flatMap((t) => t.steps.flatMap((s, i) => (s.code && new Set(s.code).size < s.code.length ? [`${t.id} step ${i + 1}`] : [])));
+  if (twice.length) warnings.push(`${twice.length} step(s) list the same line twice (an old link repair could do this): read the code again and save the trace with the right lines: ${twice.slice(0, 12).join(", ")}${twice.length > 12 ? ", ..." : ""}`);
   const camel = /\b[A-Z][a-z0-9]+(?:[A-Z][a-z0-9]+)+\b/;
   for (const p of map.processes) {
     for (const n of p.nodes) {

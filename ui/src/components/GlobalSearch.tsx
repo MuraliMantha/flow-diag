@@ -5,12 +5,14 @@ import { SearchIcon } from "./Icons";
 
 interface Props {
   map: FlowMap;
+  /** Only what a reader who does not code can open. */
+  simple?: boolean;
   onGo: (target: SearchTarget) => void;
 }
 
 /** Search across the whole map from the top bar. `/` focuses it; ↑ ↓ pick, Enter goes, Esc closes. */
-export const GlobalSearch = forwardRef<HTMLInputElement, Props>(function GlobalSearch({ map, onGo }, ref) {
-  const index = useMemo(() => buildIndex(map), [map]);
+export const GlobalSearch = forwardRef<HTMLInputElement, Props>(function GlobalSearch({ map, simple, onGo }, ref) {
+  const index = useMemo(() => buildIndex(map).filter((i) => !simple || i.type === "process").map((i) => (simple ? { ...i, primary: [i.title] } : i)), [map, simple]);
   const [query, setQuery] = useState("");
   const [open, setOpen] = useState(false);
   const [active, setActive] = useState(0);
@@ -49,7 +51,7 @@ export const GlobalSearch = forwardRef<HTMLInputElement, Props>(function GlobalS
           aria-expanded={show}
           aria-controls="gsearch-results"
           aria-activedescendant={show && flat[active] ? `gs-${active}` : undefined}
-          placeholder="Search everything…"
+          placeholder={simple ? "Search…" : "Search everything…"}
           value={query}
           onChange={(e) => {
             setQuery(e.target.value);

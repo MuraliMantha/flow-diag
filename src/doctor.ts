@@ -1,5 +1,6 @@
 import { promises as fs } from "node:fs";
 import { changesSinceMap } from "./changes.js";
+import { health } from "./shared/health.js";
 import { impactHeadline } from "./shared/impact.js";
 import { checkRefs } from "./refs.js";
 import { homeDir, readMap } from "./store.js";
@@ -52,10 +53,11 @@ export async function doctor(root: string, port: number): Promise<Check[]> {
   if (refs.noSource) out.push({ state: "warn", text: "None of the files the map points at are here", fix: "run this in the project's own folder" });
   else if (refs.stale.length) out.push({ state: "warn", text: `${refs.stale.length} of ${refs.checked} links to the code are out of date`, fix: "run 'flow-diag refresh'" });
   else out.push({ state: "ok", text: `All ${refs.checked} links to the code work` });
-  if (!changes.tracked) out.push({ state: "warn", text: changes.why!, fix: "keep the project in git to see what changed since the map was made" });
+  const h = health(changes, refs);
+  if (refs.noSource) return out;
+  if (!changes.tracked) out.push({ state: "warn", text: `${h.text}: ${changes.why!}`, fix: "keep the project in git to see what changed since the map was made" });
   else {
-    const n = changes.impact.journeys.filter((j) => j.reach === "lines").length;
-    out.push(n ? { state: "warn", text: `Code changed since this map. ${impactHeadline(changes.impact)}`, fix: "run /flow-diag:refresh in Claude Code" } : { state: "ok", text: "No journey's code changed since this map" });
+    out.push(h.state === "review" ? { state: "warn", text: `${h.text}. ${impactHeadline(changes.impact)}`, fix: "run /flow-diag:refresh in Claude Code" } : { state: "ok", text: h.text });
   }
   return out;
 }

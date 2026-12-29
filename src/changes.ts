@@ -1,8 +1,10 @@
 import { createHash } from "node:crypto";
 import { promises as fs } from "node:fs";
 import path from "node:path";
-import { changesSince, commitBefore, findRepos, git, headOf, isRevision, movedLine, repoOf, type FileChange } from "./git.js";
-import { parseRef, symbolsIn } from "./refs.js";
+import { changesSince, commitBefore, filesAt, findRepos, git, headOf, isRevision, movedLine, repoOf, type FileChange } from "./git.js";
+import { blockAt, CodeFile, compare, markOf, meaningful, printsOf, type Load } from "./fingerprint.js";
+import { symbolsIn } from "./refs.js";
+import { parseRef } from "./shared/ref.js";
 import { impactOf, refFile, type Impact } from "./shared/impact.js";
 import type { FlowMap } from "./shared/schema.js";
 
@@ -19,43 +21,6 @@ export function citedFiles(map: FlowMap): Set<string> {
 
 /** Folders in the map end the walk too: "server/products" may itself be a repository. */
 const reposFor = (root: string, map: FlowMap) => findRepos(root, [...citedFiles(map)].map((f) => `${f}/x`));
-
-const DEF = /^\s*(?:@\w|(?:export\s+|default\s+|public\s+|private\s+|protected\s+|static\s+|async\s+|abstract\s+|final\s+|override\s+)*(?:def|class|function|interface|type|enum|const|let|var|func|fn|impl|struct|trait|module)\b|(?:public|private|protected|internal|static)\s|(?:async\s+)?[A-Za-z_$][\w$]*\s*\([^;]*\)\s*(?::[^;]*)?\{\s*$)/;
-const indentOf = (l: string) => l.match(/^\s*/)![0].replace(/\t/g, "    ").length;
-const KEYWORD = /^\s*(?:if|for|while|switch|catch|else|return|with|do|try)\b/;
-const isDef = (l: string) => DEF.test(l) && !KEYWORD.test(l);
-
-/** The function or class around a line (1-based, inclusive). Top-level code gives a few lines around it. */
-export function blockAt(lines: string[], line: number): [number, number] {
-  let i = Math.min(Math.max(line, 1), lines.length) - 1;
-  while (i < lines.length - 1 && !lines[i]!.trim()) i++;
-  while (i < lines.length - 1 && /^\s*@/.test(lines[i]!)) i++;
-  let s = i;
-  if (!isDef(lines[i] ?? "")) {
-    const at = indentOf(lines[i] ?? "");
-    s = -1;
-    for (let k = i - 1, limit = at; k >= 0 && limit > 0; k--) {
-      const l = lines[k]!;
-      if (!l.trim() || indentOf(l) >= limit) continue;
-      limit = indentOf(l);
-      if (isDef(l)) {
-        s = k;
-        break;
-      }
-    }
-    if (s === -1) return [Math.max(1, i - 2), Math.min(lines.length, i + 4)];
-  }
-  const own = indentOf(lines[s]!);
-  let e = s;
-  for (let k = s + 1; k < lines.length; k++) {
-    const l = lines[k]!;
-    if (!l.trim()) continue;
-    if (indentOf(l) <= own && !/^\s*[)}\]]/.test(l)) break;
-    e = k;
-  }
-  while (s > 0 && /^\s*@/.test(lines[s - 1]!)) s--;
-  return [s + 1, e + 1];
-}
 
 export interface Changes {
   /** False when the project (or the commit it was checked at) is not in git: nothing can be said. */
@@ -82,7 +47,18 @@ async function textAt(root: string, repos: string[], file: string, commit?: stri
   }
 }
 
-/** A code path's cited files, as they are now. Same code, same mark. */
+/** The files on disk, each read once. */
+export function loader(root: string): Load {
+  const seen = new Map<string, Promise<CodeFile | null>>();
+  return (file) => {
+    const f = refFile(file);
+    let p = seen.get(f);
+    if (!p) seen.set(f, (p = textAt(root, [], f).then((l) => (l ? new CodeFile(f, l) : null))));
+    return p;
+  };
+}
+
+/** The mark 1.0.0-rc.2 used: a hash of whole files. Still read from maps it saved. */
 export async function traceMark(root: string, map: FlowMap, id: string, cache = new Map<string, Promise<string>>()): Promise<string> {
   const files = [...new Set(map.traces.find((t) => t.id === id)?.steps.flatMap((s) => (s.code ?? []).map(refFile)) ?? [])].sort();
   const read = (f: string) => {
@@ -96,7 +72,7 @@ export async function traceMark(root: string, map: FlowMap, id: string, cache = 
 }
 
 /** Work out what a set of file changes does to the map. */
-export async function impactOfChanges(root: string, map: FlowMap, files: FileChange[], opts: { repos: string[]; to?: string; skip?: ReadonlySet<string>; fresh?: (trace: string) => boolean; reverted?: ReadonlySet<string> } = { repos: [] }): Promise<Impact> {
+export async function impactOfChanges(root: string, map: FlowMap, files: FileChange[], opts: { repos: string[]; to?: string; from?: (repo: string) => string | undefined; skip?: ReadonlySet<string>; verdict?: ReadonlyMap<string, ReadonlySet<string>> } = { repos: [] }): Promise<Impact> {
   const by = new Map<string, FileChange>();
   for (const c of files) {
     by.set(c.file, c);
@@ -107,9 +83,26 @@ export async function impactOfChanges(root: string, map: FlowMap, files: FileCha
   await Promise.all(
     files.filter((c) => c.status !== "deleted" && (cited.has(c.file) || (c.from && cited.has(c.from)))).map(async (c) => texts.set(c.file, await textAt(root, opts.repos, c.file, opts.to))),
   );
+  // The same files before the change, to tell a new comment or blank line from new code.
+  const before = new Map<string, string>();
+  if (opts.from)
+    await Promise.all(
+      opts.repos.map(async (r) => {
+        const commit = opts.from!(r);
+        const mine = files.filter((c) => c.hunks?.length && texts.get(c.file) && repoOf(opts.repos, c.file) === r);
+        const inside = (f: string) => (r === "." ? f : f.slice(r.length + 1));
+        const old = commit ? await filesAt(path.join(root, r), commit, mine.map((c) => inside(c.from ?? c.file))) : new Map<string, string>();
+        for (const c of mine) {
+          const t = old.get(inside(c.from ?? c.file));
+          if (t !== undefined) before.set(c.file, `\n${meaningful(t.split(/\r?\n/), c.file).join("\n")}\n`);
+        }
+      }),
+    );
   const touched = (ref: string, trace: string, text: string): "lines" | "file" | null => {
+    const known = opts.verdict?.get(trace);
+    if (known) return known.has(ref) ? "lines" : null;
     const c = by.get(refFile(ref));
-    if (!c) return opts.reverted?.has(trace) ? "lines" : null;
+    if (!c) return null;
     const { line, end } = parseRef(ref);
     const lines = texts.get(c.file);
     // Gone, new, or no line to compare: take it as changed.
@@ -127,13 +120,19 @@ export async function impactOfChanges(root: string, map: FlowMap, files: FileCha
       const [a, b] = span(at);
       return names.some((s) => lines.slice(Math.max(0, a - 1), b).join("\n").includes(s));
     };
-    if (opts.fresh?.(trace)) return hits(...span(line)) ? "lines" : "file";
-    if (now === null) return "lines";
-    if (now === line) return hits(...span(line)) ? "lines" : "file";
+    const changed = (at: number) => {
+      const [a, b] = span(at);
+      if (!hits(a, b)) return false;
+      const old = before.get(c.file);
+      const block = meaningful(lines.slice(a - 1, b), c.file).join("\n");
+      return !old || !block || !old.includes(`\n${block}\n`);
+    };
+    if (now === null) return !before.has(c.file) || changed(Math.min(line, lines.length)) ? "lines" : "file";
+    if (now === line) return changed(line) ? "lines" : "file";
     const oldFits = named(now);
     const newFits = line <= lines.length && named(line);
     const spots = names.length === 0 ? [now] : oldFits === newFits ? [now, ...(line <= lines.length ? [line] : [])] : [oldFits ? now : line];
-    return spots.some((at) => hits(...span(at))) ? "lines" : "file";
+    return spots.some(changed) ? "lines" : "file";
   };
   const list = files.map((c) => c.file);
   const known = impactOf(map, [...new Set([...list, ...files.flatMap((c) => (c.from ? [c.from] : []))])], touched, opts.skip);
@@ -143,10 +142,58 @@ export async function impactOfChanges(root: string, map: FlowMap, files: FileCha
   return { ...known, known: list.filter((f) => seen.has(f)), unknown: list.filter((f) => !seen.has(f)) };
 }
 
+/**
+ * Code paths that carry their own proof: the ones whose code is exactly as it
+ * was when last checked, and for the others which links point at changed code.
+ * It does not matter what else changed in the file, or whether it is committed.
+ */
+export async function checkedPaths(root: string, map: FlowMap, load = loader(root)): Promise<{ skip: Set<string>; verdict: Map<string, Set<string>> }> {
+  const skip = new Set<string>();
+  const verdict = new Map<string, Set<string>>();
+  const cache = new Map<string, Promise<string>>();
+  await Promise.all(
+    map.traces.map(async (t) => {
+      const prints = printsOf(map, t.id);
+      if (prints) {
+        const refs = t.steps.flatMap((s) => s.code ?? []);
+        const seen = await Promise.all(refs.map((r, i) => compare(load, r, prints[i]!)));
+        const changed = refs.filter((_, i) => seen[i]!.state === "changed");
+        if (changed.length) verdict.set(t.id, new Set(changed));
+        else skip.add(t.id);
+        return;
+      }
+      const old = map.checked?.traces?.[t.id];
+      if (old && (await traceMark(root, map, t.id, cache)) === old) skip.add(t.id);
+    }),
+  );
+  return { skip, verdict };
+}
+
 /** What changed in the code since the map was last checked against it. */
 export async function changesSinceMap(root: string, map: FlowMap): Promise<Changes> {
+  const f = await filesSinceMap(root, map);
+  const { skip, verdict } = await checkedPaths(root, map);
+  if (!f.tracked) {
+    // Without git the fingerprints still know, once every code path has them.
+    if (!map.traces.length || !map.traces.every((t) => printsOf(map, t.id))) return { ...f, impact: NOTHING };
+    return { tracked: true, since: map.checked!.at, files: [], impact: await impactOfChanges(root, map, [], { repos: [], skip, verdict }) };
+  }
+  const impact = await impactOfChanges(root, map, f.files, { repos: f.repos, skip, verdict, from: (r) => f.commits[r] });
+  return { tracked: true, since: f.since, files: f.files, impact };
+}
+
+interface FilesSince {
+  tracked: boolean;
+  why?: string;
+  since?: string;
+  files: FileChange[];
+  repos: string[];
+  commits: Record<string, string>;
+}
+
+async function filesSinceMap(root: string, map: FlowMap): Promise<FilesSince> {
   const repos = await reposFor(root, map);
-  if (!repos.length) return { tracked: false, why: "This project is not in git, so changes cannot be followed.", files: [], impact: NOTHING };
+  if (!repos.length) return { tracked: false, why: "This project is not in git, so changes cannot be followed.", files: [], repos, commits: {} };
   const checked = map.checked ?? (await baseline(root, repos, map.generatedAt));
   const files: FileChange[] = [];
   const lost: string[] = [];
@@ -165,19 +212,10 @@ export async function changesSinceMap(root: string, map: FlowMap): Promise<Chang
     }),
   );
   if (!repos.some((r) => checked.commits[r]) || lost.length === repos.length) {
-    return { tracked: false, why: "The commit this map was made from is not in this copy of the repository.", files: [], impact: NOTHING };
+    return { tracked: false, why: "The commit this map was made from is not in this copy of the repository.", files: [], repos, commits: {} };
   }
   files.sort((a, b) => a.file.localeCompare(b.file));
-  // Code paths saved or confirmed since then, whose files have not changed again.
-  const marks = map.checked?.traces ?? {};
-  const cache = new Map<string, Promise<string>>();
-  const skip = new Set<string>();
-  await Promise.all(Object.entries(marks).map(async ([id, m]) => (await traceMark(root, map, id, cache)) === m && skip.add(id)));
-  // Checked after a change that was then undone: the code equals the old commit, but not what was checked.
-  const touchedFiles = new Set(files.flatMap((c) => [c.file, c.from]));
-  const reverted = new Set(map.traces.filter((t) => t.id in marks && !skip.has(t.id) && !t.steps.some((s) => s.code?.some((r) => touchedFiles.has(refFile(r))))).map((t) => t.id));
-  const impact = await impactOfChanges(root, map, files, { repos, skip, reverted, fresh: (t) => t in marks });
-  return { tracked: true, since: checked.at, files, impact };
+  return { tracked: true, since: checked.at, files, repos, commits: checked.commits };
 }
 
 /** Changes picked by the user: uncommitted ones, since a revision, or in one commit. */
@@ -195,6 +233,7 @@ export async function changesFor(root: string, map: FlowMap, pick: { base?: stri
   for (const r of [pick.base, pick.commit]) if (r && !isRevision(r)) throw new Error(`Not a git revision: '${r}'`);
   const files: FileChange[] = [];
   const failed: string[] = [];
+  const starts = new Map<string, string>();
   const to = pick.commit;
   for (const r of repos) {
     const dir = path.join(root, r);
@@ -202,10 +241,11 @@ export async function changesFor(root: string, map: FlowMap, pick: { base?: stri
       if (to) {
         const parent = await git(dir, ["rev-parse", "--verify", "--quiet", `${to}~1`]).then((s) => s.trim(), () => EMPTY_TREE);
         files.push(...(await changesSince(root, r, parent, to)));
-      }
-      else {
+        starts.set(r, parent);
+      } else {
         const from = pick.base ? (await git(dir, ["merge-base", pick.base, "HEAD"])).trim() : "HEAD";
         files.push(...(await changesSince(root, r, from)));
+        starts.set(r, from);
       }
     } catch {
       failed.push(r);
@@ -213,7 +253,7 @@ export async function changesFor(root: string, map: FlowMap, pick: { base?: stri
   }
   if (failed.length === repos.length) throw new Error(`Git does not know '${pick.commit ?? pick.base ?? "HEAD"}' in this project.`);
   files.sort((a, b) => a.file.localeCompare(b.file));
-  return { tracked: true, files, impact: await impactOfChanges(root, map, files, { repos, ...(to ? { to } : {}) }) };
+  return { tracked: true, files, impact: await impactOfChanges(root, map, files, { repos, from: (r) => starts.get(r), ...(to ? { to } : {}) }) };
 }
 
 type Checked = NonNullable<FlowMap["checked"]>;
@@ -230,20 +270,25 @@ async function baseline(root: string, repos: string[], at?: string): Promise<Che
   return { at: at ?? new Date().toISOString(), commits };
 }
 
-/** Record that these code paths match the code as it is now. Outside git nothing is recorded. */
+/** Record that these code paths match the code as it is now, committed or not. */
 export async function markChecked(root: string, map: FlowMap, traces: string[], generatedAt = map.generatedAt): Promise<FlowMap> {
   const repos = await reposFor(root, map);
-  if (!repos.length) return map;
   const checked = map.checked ?? (await baseline(root, repos, generatedAt));
   // A repository the map only now points into starts from today.
   const extra = repos.filter((r) => !checked.commits[r]);
   const commits = { ...checked.commits, ...(extra.length ? (await baseline(root, extra)).commits : {}) };
-  const cache = new Map<string, Promise<string>>();
-  const alive = new Set(map.traces.map((t) => t.id));
-  const marks: Record<string, string> = {};
-  for (const [id, m] of Object.entries(checked.traces ?? {})) if (alive.has(id)) marks[id] = m;
-  for (const id of traces) if (alive.has(id)) marks[id] = await traceMark(root, map, id, cache);
-  return { ...map, checked: { at: checked.at, commits, ...(Object.keys(marks).length ? { traces: marks } : {}) } };
+  const now = new Set(traces);
+  const load = loader(root);
+  const prints: Record<string, string> = {};
+  const old: Record<string, string> = {};
+  for (const t of map.traces) {
+    if (now.has(t.id)) {
+      const mark = await markOf(map, t.id, load);
+      if (mark) prints[t.id] = mark;
+    } else if (checked.prints?.[t.id] !== undefined) prints[t.id] = checked.prints[t.id]!;
+    else if (checked.traces?.[t.id] !== undefined) old[t.id] = checked.traces[t.id]!;
+  }
+  return { ...map, checked: { at: checked.at, commits, ...(Object.keys(old).length ? { traces: old } : {}), ...(Object.keys(prints).length ? { prints } : {}) } };
 }
 
 /**
@@ -256,23 +301,21 @@ export async function stampSave(root: string, before: FlowMap | null, after: Flo
   return markChecked(root, after, traces, before?.generatedAt).catch(() => after);
 }
 
-/** When nothing is left to review and everything is committed, start counting from the current commit. */
+/** When nothing is left to review, remember today's code for every code path and start counting from here. */
 export async function settle(root: string, map: FlowMap): Promise<{ map: FlowMap; left: string[]; settled: boolean }> {
   const c = await changesSinceMap(root, map);
   const left = c.impact.traces.filter((t) => t.reach === "lines").map((t) => t.id);
   if (!c.tracked || left.length) return { map, left, settled: false };
-  const repos = await reposFor(root, map);
-  for (const r of repos) {
-    const dirty = await git(path.join(root, r), ["status", "--porcelain", "--untracked-files=no", "--ignore-submodules"]).catch(() => "?");
-    if (dirty.split("\n").some((l) => l && !/(^|\/)\.flow-diag\//.test(l.slice(3)))) return { map, left, settled: false };
-  }
-  return { map: { ...map, checked: await baseline(root, repos) }, left, settled: true };
+  const { traces: _old, ...now } = (await markChecked(root, map, map.traces.map((t) => t.id))).checked!;
+  return { map: { ...map, checked: { ...now, ...(await baseline(root, await reposFor(root, map))) } }, left, settled: true };
 }
 
-/** Files git says were renamed since the map was checked, and where old lines are now. */
-export async function movesSinceMap(root: string, map: FlowMap): Promise<Map<string, FileChange>> {
+/** Files changed since the map was checked, by their old name, with where old lines are now; null when git cannot say. */
+export async function movesSinceMap(root: string, map: FlowMap): Promise<Map<string, FileChange> | null> {
   const out = new Map<string, FileChange>();
-  const { files } = await changesSinceMap(root, map).catch(() => ({ files: [] as FileChange[] }));
+  const c = await filesSinceMap(root, map).catch(() => null);
+  if (!c?.tracked) return null;
+  const { files } = c;
   for (const c of files) out.set(c.from ?? c.file, c);
   return out;
 }

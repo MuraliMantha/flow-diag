@@ -101,6 +101,30 @@ function sizeOf(type: ProcessNode["type"], label: string): { w: number; h: numbe
 }
 
 /** Follow the first way out of every node from the start, until an end, a failure or a loop. */
+/**
+ * The way the main path takes: the first one that can still reach a good end.
+ * Maps often list the refusals first, and the main path must not run into one.
+ */
+function mainWay(p: Process, n: ProcessNode, been: readonly string[]): { to: string; when?: string } | undefined {
+  const ways = nextOf(n);
+  if (ways.length < 2) return ways[0];
+  const byId = new Map(p.nodes.map((x) => [x.id, x]));
+  const good = (from: string): boolean => {
+    const seen = new Set<string>(been);
+    const queue = [from];
+    while (queue.length) {
+      const id = queue.pop()!;
+      if (seen.has(id)) continue;
+      seen.add(id);
+      const x = byId.get(id);
+      if (x?.type === "end") return true;
+      if (x) queue.push(...nextOf(x).map((w) => w.to));
+    }
+    return false;
+  };
+  return ways.find((w) => good(w.to)) ?? ways[0];
+}
+
 export function happyPath(p: Process): string[] {
   const byId = new Map(p.nodes.map((n) => [n.id, n]));
   const start = p.nodes.find((n) => n.type === "start") ?? p.nodes[0];
@@ -108,8 +132,8 @@ export function happyPath(p: Process): string[] {
   let at = start;
   while (at && !out.includes(at.id)) {
     out.push(at.id);
-    const first = nextOf(at)[0];
-    at = first ? byId.get(first.to)! : undefined!;
+    const way = mainWay(p, at, out);
+    at = way ? byId.get(way.to)! : undefined!;
   }
   return out;
 }
@@ -259,7 +283,7 @@ export function swimlaneLayout(map: FlowMap, p: Process, options: SwimlaneOption
         bundle: (incoming.get(b.id)?.size ?? 0) > 1 ? `to:${b.id}` : `${a.id}>${b.id}`,
         style: "down",
         ...(labels.length ? { label: labels.join(" or ") } : {}),
-        happy: a.happy && b.happy && happy.indexOf(b.id) === happy.indexOf(a.id) + 1 && nextOf(n)[0]?.to === b.id,
+        happy: a.happy && b.happy && happy.indexOf(b.id) === happy.indexOf(a.id) + 1,
         back: b.row <= a.row,
       });
     }
@@ -339,7 +363,7 @@ export function playPath(p: Process, picks: Record<string, string>): string[] {
   while (at && !out.includes(at.id)) {
     out.push(at.id);
     const ways = nextOf(at);
-    const pick = ways.find((w) => w.to === picks[at!.id]) ?? ways[0];
+    const pick = ways.find((w) => w.to === picks[at!.id]) ?? mainWay(p, at, out);
     at = pick ? byId.get(pick.to)! : undefined!;
   }
   return out;
