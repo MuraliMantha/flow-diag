@@ -3922,7 +3922,7 @@ button.crumb:hover {
   }
 }
 
-@media (max-width: 1600px) {
+@media (max-width: 1720px) {
   .view-tab-count {
     display: none;
   }
@@ -3931,7 +3931,7 @@ button.crumb:hover {
   overflow: hidden;
   text-overflow: ellipsis;
 }
-@media (max-width: 1600px) {
+@media (max-width: 1720px) {
   .topbar {
     gap: 8px;
   }
@@ -3956,5 +3956,33 @@ button.crumb:hover {
   }
   .simple-stage.is-both > .canvas {
     display: none;
+  }
+}
+
+/* Letters are wider on some systems: in a small window the tabs get their own row. */
+@media (max-width: 1240px) {
+  .topbar {
+    flex-wrap: wrap;
+    height: auto;
+    padding: 8px 12px;
+  }
+  .topbar .view-tabs {
+    order: 5;
+    width: 100%;
+    overflow-x: auto;
+  }
+  .topbar .gsearch {
+    flex: 1 1 120px;
+  }
+  .topbar .topbar-spacer {
+    display: none;
+  }
+}
+@media (max-width: 1440px) {
+  .topbar .project-picker select {
+    max-width: 120px;
+  }
+  .health-btn {
+    padding: 0 8px;
   }
 }

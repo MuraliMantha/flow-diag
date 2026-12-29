@@ -387,10 +387,12 @@ test("the top bar fits every common window, with the longest status", async ({ p
     await go(page, id);
     await page.getByRole("button", { name: mode === "simple" ? "Simple" : "Technical", exact: true }).click();
     await expect(page.locator(".health-btn")).toContainText("Not checked");
-    for (const width of [1024, 1100, 1280, 1366, 1440, 1510, 1536, 1601, 1700, 1920]) {
+    // Letters wider than on this computer, as on some Linux systems.
+    for (const font of ["", "Verdana, 'DejaVu Sans', sans-serif"]) for (const width of [1024, 1100, 1280, 1366, 1440, 1510, 1536, 1601, 1700, 1920]) {
+      await page.evaluate((f) => document.documentElement.style.setProperty("--font-sans", f || "system-ui, sans-serif"), font);
       await page.setViewportSize({ width, height: 800 });
       const over = await page.evaluate(() => Math.round([...document.querySelectorAll(".topbar > *")].reduce((m, e) => Math.max(m, e.getBoundingClientRect().right), 0) - innerWidth));
-      expect(over, `${mode} at ${width}`).toBeLessThanOrEqual(0);
+      expect(over, `${mode} at ${width} ${font}`).toBeLessThanOrEqual(0);
     }
   }
 });
