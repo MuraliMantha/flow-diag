@@ -1,6 +1,6 @@
 {
   "name": "flow-diag",
-  "version": "1.0.0-rc.2",
+  "version": "1.0.0-rc.3",
   "description": "Map your project in three linked views: architecture (deployed containers, business domains, modules), technical traces of every request, job and webhook, and business processes, written by your AI coding agent and validated on every save.",
   "author": {
     "name": "MuraliMantha"

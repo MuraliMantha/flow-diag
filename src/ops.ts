@@ -13,6 +13,7 @@ import {
   type Process,
   type Trace,
 } from "./shared/schema.js";
+import { codeInPlain, plainAdvice } from "./shared/plain.js";
 
 /**
  * Pure edits on a map. Each returns the next map plus what changed, or throws
@@ -34,6 +35,16 @@ export interface Change {
   warnings: string[];
 }
 
+const PLAIN = ["plainName", "plain", "detail", "why", "importance"] as const;
+
+/** An update that says nothing about the plain text keeps what was written before. */
+function keepPlain<T extends object>(before: T | undefined, now: T): T {
+  if (!before) return now;
+  const old = before as Record<string, unknown>;
+  const kept = PLAIN.filter((k) => old[k] !== undefined && (now as Record<string, unknown>)[k] === undefined);
+  return kept.length ? { ...now, ...Object.fromEntries(kept.map((k) => [k, old[k]])) } : now;
+}
+
 function upsertById<T extends { id: string }>(
   current: T[],
   incoming: T[] | undefined,
@@ -53,8 +64,10 @@ function upsertById<T extends { id: string }>(
       at.set(item.id, next.length);
       next.push(item);
       added.push(`${label} ${item.id}`);
-    } else if (JSON.stringify(next[i]) !== JSON.stringify(item)) {
-      next[i] = item;
+    } else {
+      const kept = keepPlain(next[i]!, item);
+      if (JSON.stringify(next[i]) === JSON.stringify(kept)) continue;
+      next[i] = kept;
       updated.push(`${label} ${item.id}`);
     }
   }
@@ -147,7 +160,7 @@ export function saveInventory(map: FlowMap, entries: InventoryEntry[], replaceAr
       added.push(`${e.kind} ${e.name}`);
     } else {
       // Keep an existing 'ignored' mark unless the request sets one.
-      const merged = { ...e, ...(e.ignored || !inventory[i]!.ignored ? {} : { ignored: inventory[i]!.ignored }) };
+      const merged = { ...keepPlain(inventory[i], e), ...(e.ignored || !inventory[i]!.ignored ? {} : { ignored: inventory[i]!.ignored }) };
       if (JSON.stringify(inventory[i]) !== JSON.stringify(merged)) {
         inventory[i] = merged;
         updated.push(`${e.kind} ${e.name}`);
@@ -246,7 +259,10 @@ export function saveTrace(map: FlowMap, input: TraceInput): Change {
   }
   if (errors.length > 0) throw new OpError(errors);
 
-  const trace: Trace = { ...input, entry: entry!, covers };
+  const old = map.traces.find((t) => t.id === input.id);
+  // A step that still does the same keeps its plain sentence.
+  const steps = input.steps.map((s) => keepPlain(old?.steps.find((o) => o.action === s.action && o.label === s.label), s));
+  const trace: Trace = { ...input, steps, entry: entry!, covers };
   const at = map.traces.findIndex((t) => t.id === trace.id);
   const traces = [...map.traces];
   const added: string[] = [];
@@ -282,9 +298,12 @@ export function saveProcess(map: FlowMap, process: Process): Change {
   // A process lists every trace its nodes point at.
   const linked = new Set(process.traces ?? []);
   for (const n of process.nodes) for (const ref of n.implementedBy ?? []) linked.add(ref.trace);
-  const full: Process = { ...process, ...(linked.size > 0 ? { traces: [...linked] } : {}) };
+  const at = map.processes.findIndex((p) => p.id === process.id);
+  const old = map.processes[at];
+  // A box that still says the same keeps its plain explanation.
+  const nodes = process.nodes.map((n) => keepPlain(old?.nodes.find((o) => o.id === n.id && o.label === n.label), n));
+  const full: Process = keepPlain(old, { ...process, nodes, ...(linked.size > 0 ? { traces: [...linked] } : {}) });
 
-  const at = map.processes.findIndex((p) => p.id === full.id);
   const processes = [...map.processes];
   const added: string[] = [];
   const updated: string[] = [];
@@ -411,4 +430,87 @@ export function deleteItems(map: FlowMap, section: DeleteSection, ids: string[],
     };
   }
   return { map: next, added: [], updated: removed, warnings: [] };
+}
+
+// --- plain words -------------------------------------------------------------------
+
+export interface PlainInput {
+  project?: { plain?: string; glossary?: Array<{ word: string; meaning: string }> };
+  parts?: Array<{ id: string; plainName?: string; plain?: string }>;
+  domains?: Array<{ id: string; plain: string }>;
+  importance?: Array<{ process: string; importance: number }>;
+  nodes?: Array<{ process: string; node: string; label?: string; detail?: string; why?: string }>;
+  steps?: Array<{ trace: string; step: number; plain: string }>;
+  entries?: Array<{ kind: InventoryEntry["kind"]; name: string; plain: string }>;
+}
+
+/** Only the text for readers who do not code. Nothing about the code changes. */
+export function savePlain(map: FlowMap, input: PlainInput): Change {
+  const errors: string[] = [];
+  let count = 0;
+  const warnings: string[] = [];
+  const said = (where: string, value: string | undefined, kind: "name" | "text" = "text") => {
+    if (value === undefined) return;
+    count++;
+    const code = codeInPlain(value);
+    if (code) errors.push(`${where}: contains ${code}; say what happens in everyday words`);
+    else warnings.push(...plainAdvice(where, value, kind));
+  };
+  const next: FlowMap = structuredClone(map);
+  if (input.project) {
+    said("project.plain", input.project.plain);
+    for (const g of input.project.glossary ?? []) said(`glossary '${g.word}'`, g.meaning);
+    const words = new Map((next.project.glossary ?? []).map((g) => [g.word.toLowerCase(), g]));
+    for (const g of input.project.glossary ?? []) words.set(g.word.toLowerCase(), g);
+    if (input.project.plain) next.project.plain = input.project.plain;
+    if (words.size) next.project.glossary = [...words.values()];
+  }
+  const parts = new Map<string, Container | Actor>([...next.actors, ...next.containers].map((x) => [x.id, x]));
+  for (const p of input.parts ?? []) {
+    const at = parts.get(p.id);
+    if (!at) errors.push(`parts: '${p.id}' is no container or actor`);
+    said(`part ${p.id} name`, p.plainName, "name");
+    said(`part ${p.id}`, p.plain);
+    if (at && p.plainName) at.plainName = p.plainName;
+    if (at && p.plain) at.plain = p.plain;
+  }
+  for (const d of input.domains ?? []) {
+    const at = next.domains.find((x) => x.id === d.id);
+    if (!at) errors.push(`domains: '${d.id}' does not exist`);
+    said(`domain ${d.id}`, d.plain);
+    if (at) at.plain = d.plain;
+  }
+  const processes = new Map(next.processes.map((p) => [p.id, p]));
+  for (const i of input.importance ?? []) {
+    const at = processes.get(i.process);
+    if (!at) errors.push(`importance: process '${i.process}' does not exist`);
+    else at.importance = i.importance;
+    count++;
+  }
+  for (const n of input.nodes ?? []) {
+    const at = processes.get(n.process)?.nodes.find((x) => x.id === n.node);
+    const where = `process ${n.process} node ${n.node}`;
+    if (!at) errors.push(`${where} does not exist`);
+    said(`${where} label`, n.label);
+    said(where, n.detail);
+    said(`${where} why`, n.why);
+    if (at) Object.assign(at, n.label ? { label: n.label } : {}, n.detail ? { detail: n.detail } : {}, n.why ? { why: n.why } : {});
+  }
+  const traces = new Map(next.traces.map((t) => [t.id, t]));
+  for (const s of input.steps ?? []) {
+    const at = traces.get(s.trace)?.steps[s.step - 1];
+    if (!at) errors.push(`trace ${s.trace} has no step ${s.step}`);
+    said(`trace ${s.trace} step ${s.step}`, s.plain);
+    if (at) at.plain = s.plain;
+  }
+  const entries = new Map(next.inventory.map((e) => [entryKey(e), e]));
+  for (const e of input.entries ?? []) {
+    const at = entries.get(entryKey(e));
+    if (!at) errors.push(`entries: ${e.kind} '${e.name}' is not in the inventory`);
+    said(`${e.kind} ${e.name}`, e.plain);
+    if (at) at.plain = e.plain;
+  }
+  if (errors.length) throw new OpError(errors.slice(0, 40));
+  if (!count) throw new OpError(["Nothing to save: pass at least one of project, parts, domains, importance, nodes, steps or entries"]);
+  return { map: next, added: [], updated: [`${count} plain text${count === 1 ? "" : "s"}`], warnings: warnings.slice(0, 30) };
 }

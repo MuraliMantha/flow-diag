@@ -12,8 +12,8 @@ export const SEARCH_TYPES: readonly SearchType[] = ["process", "trace", "entry",
 
 export const SEARCH_TYPE_NAMES: Record<SearchType, string> = {
   process: "Journeys",
-  trace: "In code",
-  entry: "Entry points",
+  trace: "Code paths",
+  entry: "Starting points",
   container: "What runs",
   domain: "Business areas",
   module: "Code modules",

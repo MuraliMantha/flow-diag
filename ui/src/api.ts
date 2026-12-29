@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import { listen, type LinkState } from "./events";
 import type { Impact } from "../../src/shared/impact";
 import type { FlowMap } from "../../src/shared/schema";
 
@@ -112,43 +113,36 @@ export interface RefReport {
   noSource: boolean;
 }
 
-export type LinkState = "connecting" | "live" | "offline";
-
 interface StreamHandlers {
   onProjects: () => void;
   onMap: (projectId: string) => void;
   onFocus: (focus: FocusEvent) => void;
+  onResync: () => void;
 }
 
-/** Live updates from the viewer server. EventSource reconnects by itself. */
+/** Live updates from the viewer server, over one connection shared by every open tab. */
 export function useEventStream(handlers: StreamHandlers): LinkState {
   const [state, setState] = useState<LinkState>("connecting");
   const ref = useRef(handlers);
   ref.current = handlers;
-
-  useEffect(() => {
-    const source = new EventSource("/api/events");
-    const parse = <T,>(e: MessageEvent): T | null => {
-      try {
-        return JSON.parse(e.data as string) as T;
-      } catch {
-        return null;
-      }
-    };
-    source.addEventListener("hello", () => setState("live"));
-    source.addEventListener("projects", () => ref.current.onProjects());
-    source.addEventListener("map", (e) => {
-      const data = parse<{ projectId: string }>(e as MessageEvent);
-      if (data) ref.current.onMap(data.projectId);
-    });
-    source.addEventListener("focus", (e) => {
-      const data = parse<FocusEvent>(e as MessageEvent);
-      if (data) ref.current.onFocus(data);
-    });
-    source.onerror = () => setState(source.readyState === EventSource.CLOSED ? "offline" : "connecting");
-    source.onopen = () => setState("live");
-    return () => source.close();
-  }, []);
-
+  useEffect(
+    () =>
+      listen({
+        onState: setState,
+        onResync: () => ref.current.onResync(),
+        onEvent: (type, text) => {
+          let data: unknown;
+          try {
+            data = JSON.parse(text);
+          } catch {
+            return;
+          }
+          if (type === "projects") ref.current.onProjects();
+          else if (type === "map") ref.current.onMap((data as { projectId: string }).projectId);
+          else if (type === "focus") ref.current.onFocus(data as FocusEvent);
+        },
+      }),
+    [],
+  );
   return state;
 }

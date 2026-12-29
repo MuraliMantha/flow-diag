@@ -1,15 +1,19 @@
-import { execFile } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { promises as fs } from "node:fs";
 import path from "node:path";
 import { promisify } from "node:util";
+
+/** Inside a git hook these point at the repository of the hook, whatever the folder. */
+function cleanEnv(): NodeJS.ProcessEnv {
+  const { GIT_DIR: _d, GIT_WORK_TREE: _w, GIT_INDEX_FILE: _i, GIT_PREFIX: _p, ...env } = process.env;
+  return env;
+}
 
 const run = promisify(execFile);
 
 /** Read-only git. Never runs helpers a repository could configure (fsmonitor, external diff, textconv). */
 export async function git(cwd: string, args: string[]): Promise<string> {
-  // Inside a git hook these point at the repository of the hook, whatever the folder.
-  const { GIT_DIR: _d, GIT_WORK_TREE: _w, GIT_INDEX_FILE: _i, GIT_PREFIX: _p, ...env } = process.env;
-  const { stdout } = await run("git", ["-c", "core.fsmonitor=false", "-c", "core.quotepath=off", ...args], { cwd, env, maxBuffer: 256 * 1024 * 1024, windowsHide: true });
+  const { stdout } = await run("git", ["-c", "core.fsmonitor=false", "-c", "core.quotepath=off", ...args], { cwd, env: cleanEnv(), maxBuffer: 256 * 1024 * 1024, windowsHide: true });
   return stdout;
 }
 
@@ -61,6 +65,37 @@ export const inRepo = (repo: string, file: string) => (repo === "." ? file : `${
 /** Deepest repository that holds a file. */
 export function repoOf(repos: string[], file: string): string | undefined {
   return repos.filter((r) => r === "." || file.startsWith(`${r}/`)).sort((a, b) => (b === "." ? 0 : b.length) - (a === "." ? 0 : a.length))[0];
+}
+
+/** Many files as they were at a commit, with one git process. Paths are relative to `dir`. */
+export function filesAt(dir: string, commit: string, paths: string[]): Promise<Map<string, string>> {
+  const out = new Map<string, string>();
+  if (!paths.length || !isRevision(commit)) return Promise.resolve(out);
+  return new Promise((resolve) => {
+    const child = spawn("git", ["cat-file", "--batch"], { cwd: dir, env: cleanEnv(), windowsHide: true, stdio: ["pipe", "pipe", "ignore"] });
+    const parts: Buffer[] = [];
+    child.stdout.on("data", (b: Buffer) => parts.push(b));
+    child.on("error", () => resolve(out));
+    child.stdin.on("error", () => {});
+    child.on("close", () => {
+      const all = Buffer.concat(parts);
+      let at = 0;
+      for (const p of asked) {
+        const nl = all.indexOf(10, at);
+        if (nl === -1) break;
+        const head = all.toString("utf8", at, nl);
+        at = nl + 1;
+        const size = head.match(/^[0-9a-f]+ (\w+) (\d+)$/);
+        if (!size) continue; // "... missing"
+        const n = Number(size[2]);
+        if (size[1] === "blob") out.set(p, all.toString("utf8", at, at + n));
+        at += n + 1;
+      }
+      resolve(out);
+    });
+    const asked = paths.filter((p) => !/[\r\n]/.test(p));
+    child.stdin.end(asked.map((p) => `${commit}:./${p}\n`).join(""));
+  });
 }
 
 export const headOf = (dir: string) => git(dir, ["rev-parse", "HEAD"]).then((s) => s.trim());

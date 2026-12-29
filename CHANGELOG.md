@@ -1,5 +1,32 @@
 # Changelog
 
+## 1.0.0-rc.3
+
+Anyone can read the map now, not only developers. Saving is safe, and links no longer raise false alarms. Existing maps keep working.
+
+### Simple view
+
+- **Simple is the default**: no code names, addresses or technology names anywhere. **Technical** shows everything as before. The choice is remembered and keeps your place.
+- **Home** says what the app is, then lets you follow one kind of user, or what runs by itself.
+- **Journeys as a numbered list** beside the picture. "If not..." stands under the step where it is decided. Click a step for what happens, why, and what can go wrong.
+- **How it is built** in about eight boxes. Lines appear only for the box you click.
+- **Plain text in the map** (all optional): `plain`, `plainName`, `detail`, `why`, `importance` and a `glossary`. Code in them is rejected, jargon and long sentences are warned about. Saving a journey or code path again keeps them.
+- **`/flow-diag:simplify`** with the tools `get_plain_todo` and `save_plain` writes what is missing, one area at a time, and continues where it stopped.
+
+### Safe
+
+- **No lost saves** when several agents or programs save at once. Saves wait for each other, and a map changed by hand in between is noticed.
+- **Undo**: `flow-diag undo`. Every replaced version is kept on your computer (the last 20, and one a day for a week).
+- **The page no longer hangs on "Loading map..."** with several tabs open: they share one live connection.
+
+### True
+
+- **Link checks and repair use the code itself.** Each link remembers the function and line it points at, so moved code is found again and other changes in the same file raise no alarm. Changes to comments and blank lines do not count.
+- **Repair never guesses**, never moves a link to a line the step already names, and has nothing left to do when run twice.
+- **Reviewing no longer needs a commit.**
+- **One status everywhere** (viewer, `doctor`, `check`, `get_status`): "Up to date", "N journeys may be out of date" or "Not checked against the code".
+- The main path of a journey no longer runs into a refusal that happens to be listed first.
+
 ## 1.0.0-rc.2
 
 The viewer is easier to read, the map keeps up with the code, and it helps with daily changes. Existing maps, tools and links keep working.

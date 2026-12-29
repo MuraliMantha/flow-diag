@@ -1,7 +1,11 @@
 import { promises as fs } from "node:fs";
 import path from "node:path";
-import { blockAt, movesSinceMap } from "./changes.js";
+import { checkedPaths, loader, movesSinceMap } from "./changes.js";
+import { compare, enclosing, printsOf } from "./fingerprint.js";
 import { movedLine, type FileChange } from "./git.js";
+import { parseRef } from "./shared/ref.js";
+
+export { parseRef };
 import type { FlowMap } from "./shared/schema.js";
 
 /**
@@ -29,22 +33,17 @@ export interface RefReport {
   noSource: boolean;
 }
 
-const REF = /^(.+?)(?::(\d+)(?:-(\d+))?)?$/;
 const NEAR = 30;
 
-export function parseRef(ref: string): { file: string; line?: number; end?: number } {
-  const m = ref.trim().match(REF);
-  if (!m) return { file: ref.trim() };
-  return { file: m[1]!, ...(m[2] ? { line: Number(m[2]) } : {}), ...(m[3] ? { end: Number(m[3]) } : {}) };
-}
-
-/** Code names in prose: CamelCase, snake_case, dotted or called names. */
+/** Code names in prose: CamelCase, snake_case, `Service.grant` and `provision()`. */
 export function symbolsIn(text: string): string[] {
   const out = new Set<string>();
+  // One plain word counts when it is written as code: called, or a member of a class.
+  const plain = new Set([...text.matchAll(/\b([A-Za-z_]\w{2,})\(/g), ...text.matchAll(/\b[A-Z][A-Za-z0-9_]*[a-z][A-Za-z0-9_]*\.([a-z_]\w{2,})\b/g)].map((m) => m[1]!));
   for (const m of text.matchAll(/[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*/g)) {
     for (const part of m[0].split(".")) {
       const isCode = /_/.test(part) || /[a-z][A-Z]/.test(part) || /^[A-Z][a-z0-9]+[A-Z]/.test(part);
-      if (isCode && part.length >= 4) out.add(part);
+      if ((isCode && part.length >= 4) || plain.has(part)) out.add(part);
     }
   }
   return [...out];
@@ -56,6 +55,10 @@ interface Target {
   symbols: string[];
   /** The words around the reference. */
   text?: string;
+  /** The code path and the position of this link in it, for its fingerprint. */
+  trace?: { id: string; n: number };
+  /** The other links of the same step. */
+  beside?: () => string[];
   /** Put another reference in this place. */
   set: (ref: string) => void;
 }
@@ -68,9 +71,14 @@ function targets(map: FlowMap): Target[] {
     m.components?.forEach((c) => c.code && out.push({ where: `module ${m.id} component ${c.name}`, ref: c.code, symbols: symbolsIn(c.name), text: c.name, set: (r) => (c.code = r) }));
   });
   map.inventory.forEach((e) => e.code && out.push({ where: `inventory ${e.kind} ${e.name}`, ref: e.code, symbols: [], set: (r) => (e.code = r) }));
-  map.traces.forEach((t) =>
-    t.steps.forEach((s, i) => s.code?.forEach((c, k) => out.push({ where: `trace ${t.id} step ${i + 1}`, ref: c, symbols: symbolsIn(s.action), text: s.action, set: (r) => (s.code![k] = r) }))),
-  );
+  for (const t of map.traces) {
+    let n = 0;
+    t.steps.forEach((s, i) =>
+      s.code?.forEach((c, k) =>
+        out.push({ where: `trace ${t.id} step ${i + 1}`, ref: c, symbols: symbolsIn(s.action), text: s.action, trace: { id: t.id, n: n++ }, beside: () => s.code!.filter((_, x) => x !== k), set: (r) => (s.code![k] = r) }),
+      ),
+    );
+  }
   return out;
 }
 
@@ -95,7 +103,11 @@ export async function checkRefs(root: string, map: FlowMap): Promise<RefReport> 
   };
 
   const stale: StaleRef[] = [];
+  /** Links that only look wrong because no name in the step is near: confirmed against git below. */
+  const doubt: Array<{ at: StaleRef; line: number; file: string }> = [];
   const all = targets(map);
+  const code = loader(root);
+  const { skip } = await checkedPaths(root, map, code);
   for (const t of all) {
     const { file, line } = parseRef(t.ref);
     const abs = path.resolve(root, file);
@@ -114,18 +126,45 @@ export async function checkRefs(root: string, map: FlowMap): Promise<RefReport> 
       stale.push({ where: t.where, ref: t.ref, problem: `line ${line} is past the end of the file (${got.lines.length} lines)`, ...suggest(got.lines, t.symbols, file) });
       continue;
     }
+    // Checked before and the same since: right, whatever the step calls it.
+    const print = t.trace && printsOf(map, t.trace.id)?.[t.trace.n];
+    if (print) {
+      const seen = await compare(code, t.ref, print);
+      if (seen.state === "same") continue;
+      if (seen.state === "moved") {
+        stale.push({ where: t.where, ref: t.ref, problem: `the code moved to line ${seen.line}`, suggestion: `${file}:${seen.line}` });
+        continue;
+      }
+    } else if (t.trace && skip.has(t.trace.id)) continue;
     if (t.symbols.length === 0) continue;
     const lo = Math.max(0, line - 1 - NEAR);
     const hi = Math.min(got.lines.length, line + NEAR);
     const window = got.lines.slice(lo, hi).join("\n");
-    if (t.symbols.some((s) => window.includes(s))) continue;
+    // Far below its class heading is still inside that class.
+    if (t.symbols.some((s) => window.includes(s)) || named(enclosing(got.lines, line), t.symbols)) continue;
     const hint = suggest(got.lines, t.symbols, file);
     // Only flag when a named symbol exists elsewhere in the file: prose may name things that are not in this file.
-    if (hint.suggestion) stale.push({ where: t.where, ref: t.ref, problem: `none of ${t.symbols.slice(0, 3).join(", ")} appear within ${NEAR} lines of line ${line}`, ...hint });
+    if (hint.suggestion) {
+      const at = { where: t.where, ref: t.ref, problem: `none of ${t.symbols.slice(0, 3).join(", ")} appear within ${NEAR} lines of line ${line}`, ...hint };
+      stale.push(at);
+      doubt.push({ at, line, file });
+    }
+  }
+  if (doubt.length) {
+    // The step names nothing nearby, but the cited line has not changed or moved since the map was checked: it is right.
+    const moves = await movesSinceMap(root, map);
+    if (moves)
+      for (const d of doubt) {
+        const c = moves.get(d.file);
+        if (!c || (c.status === "changed" && c.hunks && movedLine(c.hunks, d.line) === d.line)) stale.splice(stale.indexOf(d.at), 1);
+      }
   }
   const noSource = all.length > 0 && stale.length === all.length && stale.every((s) => s.problem === "file not found");
   return { checked: all.length, stale, noSource };
 }
+
+const escape = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+const named = (heads: string[], symbols: string[]) => heads.some((h) => symbols.some((s) => new RegExp(`\\b${escape(s)}\\b`).test(h)));
 
 function suggest(lines: string[], symbols: string[], file: string): { suggestion?: string } {
   for (const s of symbols) {
@@ -156,102 +195,54 @@ export interface RepairPlan {
   map: FlowMap;
 }
 
-const escape = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-
-/** Every line that defines this name. */
-function definitions(lines: string[], name: string): number[] {
-  const n = escape(name);
-  const re = new RegExp(`^\\s*(?:export\\s+|default\\s+|public\\s+|private\\s+|protected\\s+|static\\s+|async\\s+|abstract\\s+)*(?:def|class|function\\*?|interface|type|enum|const|let|var|func|fn|struct|trait)\\s+${n}\\b`);
-  // A method in a braces language: "create(order) {", never a call that ends a statement.
-  const method = new RegExp(`^\\s+(?:public\\s+|private\\s+|protected\\s+|static\\s+|async\\s+)*${n}\\s*\\([^;]*\\)\\s*(?::[^;{]+)?\\{\\s*$`);
-  const out: number[] = [];
-  lines.forEach((l, i) => (re.test(l) || (method.test(l) && !/^\s*(?:if|for|while|switch|catch|return)\b/.test(l))) && out.push(i + 1));
-  return out;
-}
 
 /**
- * The one place an outdated link can mean, or null. Only names written as code
- * in the step count, and only when the file defines them exactly once.
- */
-function onlyPlace(lines: string[], text: string): { line: number; name: string } | null {
-  // "Orders.create": the method, inside the only class of that name.
-  const pairs = [...text.matchAll(/\b([A-Z][A-Za-z0-9_]*)\.([A-Za-z_][A-Za-z0-9_]*)/g)];
-  const found = new Map<number, string>();
-  const covered = new Set<string>();
-  for (const [, cls, method] of pairs) {
-    const at = definitions(lines, cls!);
-    if (at.length !== 1) continue;
-    const [from, to] = blockAt(lines, at[0]!);
-    const inside = definitions(lines, method!).filter((l) => l > from && l <= to);
-    if (inside.length > 1) return null;
-    if (inside.length === 1) {
-      found.set(inside[0]!, `${cls}.${method}`);
-      covered.add(cls!).add(method!);
-    }
-  }
-  for (const name of symbolsIn(text)) {
-    if (covered.has(name)) continue;
-    const at = definitions(lines, name);
-    if (at.length > 1) return null;
-    if (at.length === 1) found.set(at[0]!, name);
-  }
-  if (found.size !== 1) return null;
-  const [line, name] = [...found][0]!;
-  return { line, name };
-}
-
-/**
- * Which outdated links can be moved with certainty. Uses git first (the very
- * line that was cited, wherever it is now), then the only definition of the
- * name in the step. Anything else is left for review. Nothing is written.
+ * Which outdated links can be moved with certainty: the very same function is
+ * now somewhere else in the file, or git shows where the cited line went and
+ * it is still inside something the step names. A name that merely exists once
+ * in the file proves nothing (a step may name several things), so that is only
+ * a suggestion. Nothing is written here.
  */
 export async function planRepair(root: string, map: FlowMap): Promise<RepairPlan> {
   const next = structuredClone(map);
   const report = await checkRefs(root, map);
-  if (report.noSource) return { moves: [], review: report.stale, map };
+  if (report.noSource || !report.stale.length) return { moves: [], review: report.stale, map };
   const stale = new Map(report.stale.map((s) => [`${s.where}\0${s.ref}`, s]));
   const moves: LinkMove[] = [];
   const review: StaleRef[] = [];
-  const changed = stale.size ? await movesSinceMap(root, map) : new Map<string, FileChange>();
-  const texts = new Map<string, string[] | null>();
-  const load = async (file: string) => {
-    if (!texts.has(file)) texts.set(file, await fs.readFile(path.join(root, file), "utf8").then((t) => t.split(/\r?\n/), () => null));
-    return texts.get(file)!;
-  };
+  const changed = (await movesSinceMap(root, map)) ?? new Map<string, FileChange>();
+  const load = loader(root);
   for (const t of targets(next)) {
     const s = stale.get(`${t.where}\0${t.ref}`);
     if (!s) continue;
-    const { file, line, end } = parseRef(t.ref);
+    const from = t.ref;
+    const { file, line, end } = parseRef(from);
     const span = end && line ? end - line : 0;
     const c = changed.get(file);
     const renamed = c?.status === "renamed" && c.from === file;
     const now = renamed ? c.file : file;
-    const lines = s.problem.startsWith("points outside") ? null : await load(now);
-    const at = (l: number) => `${now}:${l}${span ? `-${Math.min(l + span, lines!.length)}` : ""}`;
-    const move = (to: string, why: string) => {
-      moves.push({ where: t.where, from: t.ref, to, why });
+    const code = s.problem.startsWith("points outside") ? null : await load(now);
+    const move = (at: number | undefined, why: string): boolean => {
+      const to = at === undefined ? now : `${now}:${at}${span ? `-${Math.min(at + span, code!.lines.length)}` : ""}`;
+      if (to === from || t.beside?.().includes(to)) return false;
+      moves.push({ where: t.where, from, to, why });
       t.set(to);
+      return true;
     };
-    if (!lines) {
-      review.push(s);
-      continue;
-    }
-    if (renamed && line === undefined) {
-      move(now, "git shows the file was renamed");
-      continue;
-    }
-    // Git knows where that exact line went, and the name in the step is there.
-    const moved = c?.hunks && line ? movedLine(c.hunks, line) : null;
-    if (moved && (moved !== line || renamed) && moved <= lines.length) {
-      const near = lines.slice(Math.max(0, moved - 1 - NEAR), moved + NEAR).join("\n");
-      if (t.symbols.some((x) => new RegExp(`\\b${escape(x)}\\b`).test(near))) {
-        move(at(moved), "git shows the same line moved here");
-        continue;
+    const why = renamed ? "git shows the file was renamed" : "git shows the same line moved here";
+    if (code) {
+      const print = t.trace && printsOf(map, t.trace.id)?.[t.trace.n];
+      if (print) {
+        const at = code.find(print, span);
+        if (at.length === 1 && move(at[0]!, "the same code is here now")) continue;
+      } else if (line === undefined) {
+        if (renamed && move(undefined, why)) continue;
+      } else if (c?.hunks) {
+        const at = movedLine(c.hunks, line);
+        if (at && at <= code.lines.length && (!t.symbols.length ? renamed : named(enclosing(code.lines, at), t.symbols)) && move(at, why)) continue;
       }
     }
-    const only = t.text ? onlyPlace(lines, t.text) : null;
-    if (only) move(at(only.line), `the only definition of ${only.name}`);
-    else review.push(s);
+    review.push(s);
   }
   return { moves, review, map: moves.length ? next : map };
 }

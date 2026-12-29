@@ -31,6 +31,7 @@ Restart Claude Code, then in any project:
 /flow-diag:map billing         map or refresh one area
 /flow-diag:open checkout       open the map at a process or trace
 /flow-diag:refresh             after code changes: re-read only what changed
+/flow-diag:simplify            write the map in plain words, for readers who do not code
 /flow-diag:impact              which journeys and rules does my change affect?
 ```
 
@@ -69,7 +70,7 @@ your agent ──MCP──► flow-diag mcp ──writes──► <project>/.flo
 
 The map format is documented in [docs/map-format.md](docs/map-format.md). Maps written by 0.x are upgraded automatically. Commit `.flow-diag/map.json` so teammates can explore the architecture without running an agent.
 
-> `1.0.0-rc.2` is the second release candidate for 1.0: a home page in plain words, diagrams that fit a laptop screen, side panels that fold away, links that repair themselves, and the impact of a code change.
+> `1.0.0-rc.3` is the third release candidate for 1.0: a Simple view without any code words, saving that never loses work, undo, and links that no longer raise false alarms.
 
 ## CLI
 
@@ -104,6 +105,7 @@ Nothing runs by itself unless you ask for it.
 - **After code changes**, run `/flow-diag:refresh`. It moves links whose code moved, then re-reads only the code paths whose code changed.
 - **Before you finish a change**, run `flow-diag impact` or `/flow-diag:impact`. "Affected" means the function behind a step changed. "Possibly affected" means the same file or module changed. Changed files the map does not know are always listed.
 - **In your agent**: `flow-diag setup` shows a short note for CLAUDE.md or AGENTS.md; `--yes` adds it.
+- **Undo**: `flow-diag undo` puts back the version before the last save. The last 20 are kept on your computer, not in git.
 - **In CI**: `npx flow-diag@next check --ci` fails on an invalid map or outdated links.
 
 To comment on every pull request with the journeys it affects:
@@ -143,9 +145,11 @@ Double-click a box with › to open it; the breadcrumb or `Backspace` goes back 
 
 **Journeys** (business processes) read from top to bottom, with one column per person plus System. Labels are never cut. Ways a journey can fail start folded ("+2 ways this can fail"); open one, or all with **Failures**. Decisions are six-sided boxes with labelled branches. Click a step and "How it works" leads to the code behind it. Play walks the normal path; pick a branch at a decision to play that one instead.
 
-**In code** (technical traces) shows how a journey works in the code: one column per person, running part or module, and one arrow per step. Requests are solid, work handed over for later is dashed, `likely` steps are dotted with a badge, answers come back as dashed return arrows, and `condition` steps sit in an "only when" frame. The details panel shows the action, code links that open in VS Code, the matching step in the journey, and a small picture of where it happens. **Show** next to a code link shows those lines: only lines the map points at, inside the project, never `.env` or key files.
+**Simple and Technical.** The viewer opens in **Simple**: what the app is, who uses it, what each of them can do, every journey as a numbered list beside its picture, and the parts of the app as about eight boxes. No code names, addresses or technology names. **Technical** (top right) shows everything described below. The choice is remembered and keeps your place. Text for the Simple view is written by your agent with `/flow-diag:simplify`; until then simple standard sentences are shown.
 
-**Entry points** (inventory) lists every page, endpoint, job and webhook with its area, module, code paths and status (explained, not explained, ignored, outdated link), sortable and filterable, with coverage per area on top.
+**Code paths** (technical traces) shows how a journey works in the code: one column per person, running part or module, and one arrow per step. Requests are solid, work handed over for later is dashed, `likely` steps are dotted with a badge, answers come back as dashed return arrows, and `condition` steps sit in an "only when" frame. The details panel shows the action, code links that open in VS Code, the matching step in the journey, and a small picture of where it happens. **Show** next to a code link shows those lines: only lines the map points at, inside the project, never `.env` or key files.
+
+**Starting points** (inventory) lists every page, endpoint, job and webhook with its area, module, code paths and status (explained, not explained, ignored, outdated link), sortable and filterable, with coverage per area on top.
 
 **Panels**: both side panels fold to a thin rail (`[` and `]`) and can be resized; the choice is remembered per view. Below 1400 pixels the details open over the diagram when you select something. `F` shows only the diagram.
 
@@ -153,7 +157,7 @@ Double-click a box with › to open it; the breadcrumb or `Backspace` goes back 
 
 **Export** (on every view): copy the view as Mermaid (renders on GitHub as is), download it as SVG, PNG or a `.mmd` file, a test checklist, or download the whole map as `ARCHITECTURE.md`. In Claude Code, `/flow-diag:export` does the same from the chat.
 
-**Outdated links**: the viewer re-checks every code reference against the files on disk; when a file moved or a line no longer exists, an "N outdated links" badge appears and lists them. **Repair links** shows where each one moved and saves after you confirm. (When none of the files exist, as with the bundled example, the map is being read without its code and nothing is flagged.)
+**Outdated links**: the viewer re-checks every code reference against the files on disk; when a file moved or a line no longer exists, the status at the top right says so and leads to the list. **Repair links** shows where each one moved and saves after you confirm. (When none of the files exist, as with the bundled example, the map is being read without its code and nothing is flagged.)
 
 **Compare** (architecture view): compare the map with the last commit or with any map file. New boxes are marked new, changed ones changed, and removed ones stay as grey ghosts; "Details" lists every added, removed and changed item. `flow-diag diff --git` prints the same list for a pull request description.
 

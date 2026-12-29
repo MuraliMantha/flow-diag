@@ -36,7 +36,7 @@ export function keyJourneys(map: FlowMap, max = 6): HomeJourney[] {
     const entries = new Set([...traceIds(p)].flatMap((t) => [...(covers.get(t) ?? [])])).size;
     return { p, entries, person: people.has(p.actor) && p.trigger.kind === "user-action" };
   });
-  all.sort((a, b) => Number(b.person) - Number(a.person) || b.entries - a.entries || a.p.name.localeCompare(b.p.name));
+  all.sort((a, b) => (a.p.importance ?? 2) - (b.p.importance ?? 2) || Number(b.person) - Number(a.person) || b.entries - a.entries || a.p.name.localeCompare(b.p.name));
   const seen = new Map<string, number>();
   const turn = all.map((x) => {
     const n = seen.get(x.p.area) ?? 0;
@@ -91,4 +91,29 @@ export function homeAreas(map: FlowMap): HomeArea[] {
   return map.domains
     .map((d) => ({ id: d.id, name: d.name, summary: d.summary, journeys: map.processes.filter((p) => p.area === d.id).length }))
     .sort((a, b) => b.journeys - a.journeys || a.name.localeCompare(b.name));
+}
+
+export interface HomeRole {
+  id: string;
+  name: string;
+  /** Things this person can do, or things that run by themselves. */
+  journeys: HomeJourney[];
+}
+
+/** Every journey under the person who starts it; what no person starts is "Runs by itself". */
+export function homeRoles(map: FlowMap): HomeRole[] {
+  const people = new Map(map.actors.filter((a) => a.kind === "person").map((a) => [a.id, a.name]));
+  const ordered = keyJourneys(map, Number.POSITIVE_INFINITY);
+  const byId = new Map(map.processes.map((p) => [p.id, p]));
+  const groups = new Map<string, HomeJourney[]>();
+  for (const j of ordered) {
+    const p = byId.get(j.id)!;
+    const role = people.has(p.actor) ? p.actor : "";
+    groups.set(role, [...(groups.get(role) ?? []), j]);
+  }
+  const core = (id: string) => groups.get(id)!.filter((j) => byId.get(j.id)!.importance === 1).length;
+  const roles = [...people].filter(([id]) => groups.has(id)).map(([id, name]) => ({ id, name, journeys: groups.get(id)! }));
+  roles.sort((a, b) => core(b.id) - core(a.id));
+  const auto = groups.get("");
+  return auto ? [...roles, { id: "auto", name: "Runs by itself", journeys: auto }] : roles;
 }

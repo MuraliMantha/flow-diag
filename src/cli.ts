@@ -3,7 +3,7 @@ import path from "node:path";
 import { parseArgs } from "node:util";
 import { migrationLosses } from "./shared/migrate.js";
 import { validateMap as validateMapV1 } from "./shared/schema-v1.js";
-import { mapPath, parseMap, readMap, registerProject, resolveProjectRoot, serialiseMap, writeMap } from "./store.js";
+import { mapPath, parseMap, readMap, listBackups, registerProject, resolveProjectRoot, restoreBackup, serialiseMap, withMap, writeMap } from "./store.js";
 import { PRODUCT, VERSION } from "./version.js";
 import { buildViewerLink, findPort, openBrowser, probe, resolvePort, sendFocus, viewerUrl } from "./viewer.js";
 
@@ -25,6 +25,7 @@ Usage
 
 Keep the map true
   ${PRODUCT} refresh [--yes]       Repair links to code that moved (shows them first)
+  ${PRODUCT} undo [--list] [--to <n>]   Put back an earlier version of the map
   ${PRODUCT} check [--ci]          Is the map valid, and do its links work? --ci fails when not
   ${PRODUCT} doctor                Check the set-up and say how to fix each problem
 
@@ -283,15 +284,35 @@ async function refresh(argv: string[]): Promise<void> {
   if (plan.review.length) say(`\nNeed a look (${plan.review.length}), left as they are:\n${plan.review.slice(0, 40).map((s) => `  ${s.where}: ${s.ref}: ${s.problem}`).join("\n")}${plan.review.length > 40 ? `\n  ...and ${plan.review.length - 40} more` : ""}`);
   if (!plan.moves.length) say(plan.review.length ? "\nNo link can be moved with certainty." : "All links to the code work.");
   else if (await confirm(`\nMove ${plan.moves.length} link${plan.moves.length === 1 ? "" : "s"}?`, values.yes)) {
-    const now = await readMap(root);
-    if (now.status !== "ok" || now.modifiedAt !== modifiedAt) fail("the map was changed by someone else in the meantime. Run refresh again.");
-    const saved = await writeMap(root, await stampSave(root, map, plan.map), `${PRODUCT} ${VERSION} refresh`);
+    const saved = await withMap(root, async () => {
+      const now = await readMap(root);
+      if (now.status !== "ok" || now.modifiedAt !== modifiedAt) return fail("the map was changed by someone else in the meantime. Run refresh again.");
+      return writeMap(root, await stampSave(root, map, plan.map), `${PRODUCT} ${VERSION} refresh`, now);
+    });
     if (!saved.ok) fail(`not saved:\n${saved.errors.join("\n")}`);
-    say(`Moved ${plan.moves.length} link${plan.moves.length === 1 ? "" : "s"}.`);
+    say(`Moved ${plan.moves.length} link${plan.moves.length === 1 ? "" : "s"}. To go back: ${PRODUCT} undo`);
   }
   const c = await changesSinceMap(root, map);
   if (!c.tracked) say(c.why!);
   else if (c.impact.traces.some((t) => t.reach === "lines")) say(`\nCode changed since this map. ${impactHeadline(c.impact)}\nRun /flow-diag:refresh in Claude Code to have those re-read.`);
+}
+
+async function undo(argv: string[]): Promise<void> {
+  const { values } = parseArgs({ args: argv, strict: true, options: { project: { type: "string" }, list: { type: "boolean" }, to: { type: "string", default: "1" }, yes: { type: "boolean" } } });
+  const root = await projectRoot(values.project);
+  const all = await listBackups(root);
+  if (!all.length) fail("there is no earlier version of this map.");
+  const when = (iso: string) => new Date(iso).toLocaleString();
+  if (values.list) {
+    say(all.map((b, i) => `  ${String(i + 1).padStart(2)}  replaced ${when(b.at)}`).join("\n"));
+    say(`\nPut one back with '${PRODUCT} undo --to <number>'.`);
+    return;
+  }
+  const pick = all[Number(values.to) - 1];
+  if (!pick) fail(`--to must be a number from 1 to ${all.length}`);
+  if (!(await confirm(`Put back the version that was replaced ${when(pick.at)}?`, values.yes))) return;
+  await restoreBackup(root, pick);
+  say(`Done. Run '${PRODUCT} undo' again to go back to the version you just left.`);
 }
 
 async function check(argv: string[]): Promise<void> {
@@ -305,7 +326,9 @@ async function check(argv: string[]): Promise<void> {
   for (const s of refs.stale.slice(0, 20)) say(`  ${s.where}: ${s.ref}: ${s.problem}${s.suggestion ? ` (try ${s.suggestion})` : ""}`);
   if (refs.stale.length > 20) say(`  ...and ${refs.stale.length - 20} more`);
   const review = c.impact.traces.filter((t) => t.reach === "lines").length;
-  say(c.tracked ? (review ? `Code changed since this map. ${impactHeadline(c.impact)}` : "No journey's code changed since this map.") : c.why!);
+  const { health } = await import("./shared/health.js");
+  const h = health(c, refs);
+  say(`${h.text}. ${h.state === "review" ? impactHeadline(c.impact) : h.detail}`);
   if (refs.stale.length) say(`To fix: run '${PRODUCT} refresh'.`);
   if (values.ci && (refs.stale.length || (values.strict && review))) process.exit(1);
 }
@@ -388,6 +411,7 @@ async function main(): Promise<void> {
   if (first === "diff") return diff(rest);
   if (first === "export") return exportCmd(rest);
   if (first === "refresh") return refresh(rest);
+  if (first === "undo") return undo(rest);
   if (first === "check") return check(rest);
   if (first === "impact") return impact(rest);
   if (first === "explain") return explainCmd(rest);

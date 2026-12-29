@@ -54,7 +54,7 @@ describe("MCP server v2", () => {
 
   it("lists the v2 tools and the prompt", async () => {
     const { tools } = await client.listTools();
-    assert.deepEqual(tools.map((t) => t.name).sort(), ["check_refs", "delete", "explain", "export", "get_map", "get_status", "ignore_entries", "impact", "mark_checked", "open_map", "refresh_links", "save_architecture", "save_inventory", "save_process", "save_trace"]);
+    assert.deepEqual(tools.map((t) => t.name).sort(), ["check_refs", "delete", "explain", "export", "get_map", "get_plain_todo", "get_status", "ignore_entries", "impact", "mark_checked", "open_map", "refresh_links", "save_architecture", "save_inventory", "save_plain", "save_process", "save_trace"]);
     const { prompts } = await client.listPrompts();
     assert.ok(prompts.some((p) => p.name === "map_project"));
   });
@@ -150,7 +150,7 @@ describe("MCP server v2", () => {
     assert.ok((await call("impact", { files: ["../outside.ts"] })).isError);
     assert.match(await ok("refresh_links", { dry_run: true }), /Can move \d+ links?/);
     assert.ok((await call("mark_checked", { traces: ["nope"] })).isError);
-    assert.match(await ok("mark_checked", { traces: ["checkout"] }), /not in git/);
+    assert.match(await ok("mark_checked", { traces: ["checkout"] }), /still to review|up to date|Nothing left/);
     assert.match(await ok("export", { format: "checklist", id: "pay-for-order" }), /^# Test checklist[\s\S]*- \[ \]/);
   });
 

@@ -29,6 +29,13 @@ import { ProcessView } from "./process/ProcessView";
 import { TraceInspector } from "./trace/TraceInspector";
 import { TraceView } from "./trace/TraceView";
 import { isTypingTarget, timeAgo } from "./util";
+import { health } from "../../src/shared/health";
+import { simplify } from "../../src/shared/plain";
+import { HealthBadge } from "./components/HealthBadge";
+import { storedMode, storeMode, type Mode } from "./mode";
+import { SimpleHome } from "./simple/SimpleHome";
+import { SimpleJourney } from "./simple/SimpleJourney";
+import { SimpleParts } from "./simple/SimpleParts";
 
 const STEP_MS = 1600;
 
@@ -134,6 +141,10 @@ export function App() {
   const [pr, setPr] = useState<ProcessState>(initial.current.pr);
   const [prFilter, setPrFilter] = useState<{ actor: string; trigger: string }>({ actor: "", trigger: "" });
   const [playing, setPlaying] = useState(false);
+  const [wanted, setWanted] = useState<Mode>(storedMode);
+  const [role, setRole] = useState<string | null>(null);
+  const [pane, setPane] = useState<"both" | "list" | "picture">("both");
+  const [slow, setSlow] = useState(false);
   const [now, setNow] = useState(() => Date.now());
   const searchRef = useRef<HTMLInputElement>(null);
   const globalSearchRef = useRef<HTMLInputElement>(null);
@@ -217,6 +228,10 @@ export function App() {
 
   const link = useEventStream({
     onProjects: () => void loadProjects(),
+    onResync: () => {
+      void loadProjects();
+      if (projectId) void loadMap(projectId);
+    },
     onMap: (id) => {
       if (id === projectId) void loadMap(id);
       void loadProjects();
@@ -231,6 +246,32 @@ export function App() {
   });
 
   const v2: MapV2 | null = mapRes?.status === "ok" ? mapRes.map : null;
+  /** The same map in everyday words. */
+  const plain = useMemo(() => (v2 ? simplify(v2) : null), [v2]);
+  // Code paths and entry points only exist in the technical view: a link to one shows it.
+  const mode: Mode = tab === "traces" || tab === "inventory" ? "technical" : wanted;
+  const simple = mode === "simple";
+  const chooseMode = (m: Mode) => {
+    storeMode(m);
+    setWanted(m);
+    setPlaying(false);
+    setOnly(false);
+    setTourAt(null);
+    if (m === "simple" && tab === "inventory") setTab("home");
+    if (m === "simple" && tab === "traces") {
+      const b = v2 && trace ? (tr.step ? businessStepsFor(v2, trace.id, tr.step)[0] : undefined) : undefined;
+      const p = b ? { id: b.process, node: b.node } : v2 && trace ? processesUsingTrace(v2, trace.id).map((x) => ({ id: x.id, node: null }))[0] : undefined;
+      if (p) openProcess(p.id, p.node);
+      else setTab("home");
+    }
+  };
+  const waiting = !!projectId && mapRes?.project.id !== projectId && !mapError;
+  useEffect(() => {
+    setSlow(false);
+    if (!waiting) return;
+    const t = window.setTimeout(() => setSlow(true), 4000);
+    return () => window.clearTimeout(t);
+  }, [waiting]);
 
   // --- navigation between views --------------------------------------------
   const openTrace = useCallback((id: string, mark: number[] = [], step: number | null = null) => {
@@ -462,6 +503,7 @@ export function App() {
     setTourAt(null);
   }, []);
   const startTour = useCallback(() => {
+    setWanted("technical");
     setHelp(false);
     setOnly(false);
     setTourAt(0);
@@ -471,7 +513,7 @@ export function App() {
   useEffect(() => {
     if (offered.current || tour.length === 0) return;
     offered.current = true;
-    if (tab === "home" && !tourSeen()) setTourAt(0);
+    if (tab === "home" && !simple && !tourSeen()) setTourAt(0);
   }, [tour, tab]);
 
   // --- URL ----------------------------------------------------------------
@@ -525,6 +567,7 @@ export function App() {
         return;
       }
       if (help) return;
+      if (simple && (tab !== "processes" || e.key === "f" || e.key === "F" || e.key === " ")) return;
       if (only && e.key === "Escape") return setOnly(false);
       if (e.key === "f" || e.key === "F") {
         if (tab !== "home" && tab !== "inventory") setOnly((o) => !o);
@@ -572,6 +615,8 @@ export function App() {
 
   // --- render ---------------------------------------------------------------
   const project = projects?.find((p) => p.id === projectId) ?? null;
+  const state = changesNow && refsNow?.report ? health(changesNow, refsNow.report) : null;
+  const affected = changesNow?.tracked ? changesNow.impact.journeys.filter((j) => j.reach === "lines") : [];
   const linkLabel = link === "live" ? "Live" : link === "connecting" ? "Reconnecting" : "Offline";
 
   let body: ReactNode;
@@ -597,7 +642,11 @@ export function App() {
       </EmptyState>
     );
   } else if (!mapRes || mapRes.project.id !== projectId) {
-    body = <div className="loading" aria-busy="true">Loading map…</div>;
+    body = (
+      <div className="loading" aria-busy="true">
+        {slow ? "Still loading. If this stays, close other flow-diag tabs and reload." : "Loading map…"}
+      </div>
+    );
   } else if (mapRes.status === "missing") {
     body = (
       <EmptyState title={`No map for ${mapRes.project.name} yet`}>
@@ -621,6 +670,56 @@ export function App() {
           clients. This page updates as soon as the map is saved.
         </p>
       </EmptyState>
+    );
+  } else if (simple && plain && tab === "home") {
+    body = <SimpleHome map={plain} role={role} onRole={setRole} onJourney={(id) => openProcess(id)} onBuilt={() => setTab("architecture")} onSearch={() => globalSearchRef.current?.focus()} />;
+  } else if (simple && plain && tab === "architecture") {
+    body = <SimpleParts key={projectId} map={plain} />;
+  } else if (simple && plain && tab === "processes" && plain.processes.length) {
+    const p = plain.processes.find((x) => x.id === pr.id) ?? plain.processes[0]!;
+    const select = (node: string | null) => {
+      setPlaying(false);
+      setPr((x) => ({ ...x, id: p.id, node }));
+    };
+    body = (
+      <Workspace
+        view="simple"
+        focus={false}
+        leftName="Journeys"
+        selection={null}
+        left={
+          <AreaNav
+            ref={searchRef}
+            map={plain}
+            recentKey={`${projectId}:processes`}
+            label="Journeys"
+            entries={plain.processes.map((x) => ({ id: x.id, name: x.name, area: x.area, search: `${x.trigger.description} ${x.outcome}` }))}
+            selected={p.id}
+            onSelect={(id) => openProcess(id)}
+            placeholder="Find a journey"
+            empty={<>No journeys yet.</>}
+          />
+        }
+      >
+        <main className="stage">
+          <div className="stage-head">
+            <h1>{p.name}</h1>
+            <div className="stage-actions">
+              <div className="mode" role="group" aria-label="Show">
+                {(["both", "list", "picture"] as const).map((x) => (
+                  <button key={x} type="button" aria-pressed={pane === x} onClick={() => setPane(x)}>
+                    {x === "both" ? "Both" : x === "list" ? "Steps" : "Picture"}
+                  </button>
+                ))}
+              </div>
+            </div>
+          </div>
+          <div className={`simple-stage is-${pane}`}>
+            {pane !== "picture" ? <SimpleJourney map={plain} process={p} selected={pr.node} onSelect={select} onTechnical={() => chooseMode("technical")} /> : null}
+            {pane !== "list" ? <ProcessView map={plain} process={p} selected={pr.node} path={path} showFailures={false} plain onSelect={(node) => { select(node); if (node && pane === "picture") setPane("both"); }} fitKey={`${projectId}:${p.id}:simple`} /> : null}
+          </div>
+        </main>
+      </Workspace>
     );
   } else if (tab === "home" && v2 && projectId) {
     body = (
@@ -918,15 +1017,19 @@ export function App() {
     );
   }
 
-  const TABS: Array<[Tab, string, number | null]> = v2
+  const TABS: Array<[Tab, string, number | null]> = !v2 ? [] : simple
     ? [
+        ["home", "Home", null],
+        ["processes", "Journeys", null],
+        ["architecture", "How it is built", null],
+      ]
+    : [
         ["home", "Home", null],
         ["architecture", "Architecture", null],
         ["processes", "Journeys", v2.processes.length],
-        ["traces", "In code", v2.traces.length],
-        ["inventory", "Entry points", v2.inventory.length],
-      ]
-    : [];
+        ["traces", "Code paths", v2.traces.length],
+        ["inventory", "Starting points", v2.inventory.length],
+      ];
 
   const TAB_HINT: Record<Tab, string> = {
     home: "What this app does, in plain words",
@@ -979,29 +1082,52 @@ export function App() {
             ))}
           </nav>
         ) : null}
-        {v2 ? <GlobalSearch ref={globalSearchRef} map={v2} onGo={goSearch} /> : null}
+        {v2 && plain ? <GlobalSearch ref={globalSearchRef} map={simple ? plain : v2} simple={simple} onGo={goSearch} /> : null}
         <div className="topbar-spacer" />
-        {v2 && staleCount > 0 ? (
-          <button type="button" className="stale-badge" onClick={() => openInventory({ query: "", status: "", showStale: true })} title="Links to code that has moved or changed">
-            {staleCount} outdated link{staleCount === 1 ? "" : "s"}
-          </button>
+        {v2 ? (
+          <HealthBadge health={state} updated={project?.modifiedAt ? timeAgo(project.modifiedAt, now) : ""}>
+            {affected.length ? (
+              <ul>
+                {affected.map((j) => (
+                  <li key={j.id}>
+                    <button type="button" className="link-btn" onClick={() => openProcess(j.id)}>
+                      {j.name}
+                    </button>
+                  </li>
+                ))}
+              </ul>
+            ) : null}
+            {!simple && staleCount > 0 ? (
+              <p>
+                <button type="button" className="link-btn stale-badge" onClick={() => openInventory({ query: "", status: "", showStale: true })}>
+                  {staleCount} link{staleCount === 1 ? "" : "s"} to the code to repair
+                </button>
+              </p>
+            ) : null}
+          </HealthBadge>
         ) : null}
-        {project?.modifiedAt ? (
-          <span className="muted small topbar-updated" title={new Date(project.modifiedAt).toLocaleString()}>
-            Updated {timeAgo(project.modifiedAt, now)}
+        {link !== "live" ? (
+          <span className={`link-state link-${link}`} role="status" title="Changes to the map do not show up by themselves right now">
+            <span className="link-dot" aria-hidden="true" />
+            <span className="link-text">{linkLabel}</span>
           </span>
         ) : null}
-        <span className={`link-state link-${link}`} role="status">
-          <span className="link-dot" aria-hidden="true" />
-          <span className="link-text">{linkLabel}</span>
-        </span>
+        {v2 ? (
+          <div className="mode" role="group" aria-label="How much detail">
+            {(["simple", "technical"] as const).map((m) => (
+              <button key={m} type="button" aria-pressed={mode === m} onClick={() => chooseMode(m)} title={m === "simple" ? "Everyday words, no code" : "Everything, with the code"}>
+                {m === "simple" ? "Simple" : "Technical"}
+              </button>
+            ))}
+          </div>
+        ) : null}
         <button type="button" className="icon-btn theme-toggle" onClick={() => setHelp(true)} aria-label="Help" title="Help and keys (?)">
           <HelpIcon />
         </button>
         <ThemeToggle />
       </header>
       {body}
-      {help ? <HelpDialog onClose={() => setHelp(false)} onTour={tour.length ? startTour : null} /> : null}
+      {help ? <HelpDialog simple={simple} onClose={() => setHelp(false)} onTour={tour.length ? startTour : null} /> : null}
       {tourAt !== null && tour[tourAt] ? <Tour steps={tour} at={tourAt} onMove={setTourAt} onEnd={endTour} /> : null}
     </div>
     </ProjectId.Provider>
