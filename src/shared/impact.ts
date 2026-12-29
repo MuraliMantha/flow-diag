@@ -6,6 +6,7 @@
  *   file    the same file changed, elsewhere
  *   module  another file of a module the step runs in changed
  */
+import { fileKinds } from "./filekind.js";
 import type { FlowMap } from "./schema.js";
 
 export type Reach = "lines" | "file" | "module";
@@ -28,11 +29,23 @@ export interface JourneyHit {
   steps: Array<{ id: string; label: string; reach: Reach }>;
   rules: string[];
 }
+export interface AreaLink {
+  from: string;
+  to: string;
+  /** The file whose new line makes the link. */
+  file: string;
+}
 export interface Impact {
   /** Changed files the map knows, because a step, entry point or module points at them. */
   known: string[];
   /** Changed files the map says nothing about. Never read this as "no impact". */
   unknown: string[];
+  /** Changed test files the map does not cite. */
+  tests: string[];
+  /** Documents, styles, pictures, lock files and generated files the map does not cite, and what the project ignores. */
+  other: string[];
+  /** Business areas that start using another one in this change. Only links seen in the code. */
+  links?: AreaLink[];
   journeys: JourneyHit[];
   traces: TraceHit[];
 }
@@ -48,12 +61,13 @@ const under = (path: string, file: string) => path !== "" && path !== "." && (fi
  */
 export function impactOf(map: FlowMap, files: string[], touched: (ref: string, trace: string, text: string) => "lines" | "file" | null, skip: ReadonlySet<string> = new Set()): Impact {
   const known = new Set<string>();
+  const kind = fileKinds(map.project.ignore);
   const changed = new Set(files);
   const know = (ref: string) => changed.has(refFile(ref)) && known.add(refFile(ref));
   const modules = new Set<string>();
   for (const m of map.modules) {
     m.components?.forEach((c) => c.code && know(c.code));
-    for (const f of files) if (m.paths?.some((p) => under(refFile(p), f))) known.add(f), modules.add(m.id);
+    for (const f of files) if (kind(f) === "code" && m.paths?.some((p) => under(refFile(p), f))) known.add(f), modules.add(m.id);
   }
   map.inventory.forEach((e) => e.code && know(e.code));
 
@@ -92,7 +106,8 @@ export function impactOf(map: FlowMap, files: string[], touched: (ref: string, t
     if (reach) journeys.push({ id: p.id, name: p.name, area: p.area, reach, steps, rules: p.rules ?? [] });
   }
   const order = <T extends { reach: Reach; name: string; steps: unknown[] }>(a: T, b: T) => RANK[a.reach] - RANK[b.reach] || b.steps.length - a.steps.length || a.name.localeCompare(b.name);
-  return { known: files.filter((f) => known.has(f)), unknown: files.filter((f) => !known.has(f)), journeys: journeys.sort(order), traces: traces.sort(order) };
+  const rest = (k: string) => files.filter((f) => !known.has(f) && kind(f) === k);
+  return { known: files.filter((f) => known.has(f)), unknown: rest("code"), tests: rest("test"), other: rest("other"), journeys: journeys.sort(order), traces: traces.sort(order) };
 }
 
 export const REACH_TEXT: Record<Reach, string> = {
@@ -103,39 +118,70 @@ export const REACH_TEXT: Record<Reach, string> = {
 
 const plural = (n: number, one: string) => `${n} ${one}${n === 1 ? "" : "s"}`;
 
-/** What the map can and cannot say about a change. Always printed first. */
+const names = (list: string[], max: number) => {
+  const shown = list.slice(0, max);
+  const more = list.length - shown.length;
+  if (more) return `${shown.join(", ")} and ${more} more`;
+  return shown.length > 1 ? `${shown.slice(0, -1).join(", ")} and ${shown.at(-1)}` : shown.join("");
+};
+const sentence = (s: string) => (/[.!?]$/.test(s) ? s : `${s}.`);
+
+/** One sentence to act on. Never says "safe", and always counts the changed code files the map does not know. */
 export function impactHeadline(i: Impact): string {
-  const total = i.known.length + i.unknown.length;
-  if (total === 0) return "No changed files.";
-  const direct = i.journeys.filter((j) => j.reach === "lines").length;
-  const maybe = i.journeys.length - direct;
-  const said = i.known.length === 0 ? "Impact unknown: the map knows none of the changed files." : `${direct ? `${plural(direct, "journey")} affected` : "No journey directly affected"}${maybe ? `, ${maybe}${direct ? " more" : ""} possibly` : ""}.`;
-  return `${said} The map knows ${i.known.length} of ${plural(total, "changed file")}.`;
+  const code = i.known.length + i.unknown.length;
+  const aside = i.tests.length + i.other.length;
+  if (code === 0 && !i.journeys.length) return aside ? `Only tests, documents, styles or generated files changed (${plural(aside, "file")}).` : "No changed files.";
+  if (i.known.length === 0 && !i.journeys.length) return `Impact unknown: the map does not know ${code === 1 ? "the changed code file" : `any of the ${code} changed code files`}.`;
+  const direct = i.journeys.filter((j) => j.reach === "lines");
+  const maybe = i.journeys.length - direct.length;
+  const out = [direct.length ? sentence(`This change affects ${plural(direct.length, "journey")}: ${names(direct.map((j) => j.name), 3)}`) : `No journey is directly affected${maybe ? `; ${maybe} may be` : ""}.`];
+  const rule = direct.find((j) => j.rules.length)?.rules[0];
+  if (rule) out.push(`Check that: ${sentence(rule)}`);
+  if (code) out.push(i.unknown.length ? `${plural(i.unknown.length, "changed code file")} ${i.unknown.length === 1 ? "is" : "are"} not on the map yet.` : `The map knows ${code === 1 ? "the changed code file" : `all ${code} changed code files`}.`);
+  return out.join(" ");
 }
+
+const MAYBE = 5;
+/** The few closest "maybe" journeys by name. "The same module changed" alone only adds to the count. */
+function maybes(i: Impact): { shown: JourneyHit[]; more: number } {
+  const all = i.journeys.filter((j) => j.reach !== "lines");
+  const shown = all.filter((j) => j.reach === "file").slice(0, MAYBE);
+  return { shown, more: all.length - shown.length };
+}
+const asideLines = (i: Impact) => [
+  ...(i.tests.length ? [`${plural(i.tests.length, "test file")} changed.`] : []),
+  ...(i.other.length ? [`${plural(i.other.length, "file")} left out: documents, styles, pictures, generated files, or ignored by the project.`] : []),
+];
+const linkLine = (l: AreaLink) => `${l.from} now uses ${l.to}. If ${l.to} stops working, ${l.from} can stop too.`;
+const mapThese = (n: number) => `Next step: ask your agent to "map ${n === 1 ? "this file" : `these ${n} files`} with flow-diag".`;
 
 export function impactText(i: Impact, max = 30): string {
   const out = [impactHeadline(i)];
-  for (const reach of ["lines", "file", "module"] as const) {
-    const list = i.journeys.filter((j) => j.reach === reach);
-    if (!list.length) continue;
-    out.push("", `${reach === "lines" ? "Affected" : "Possibly affected"} (${REACH_TEXT[reach]}):`);
-    for (const j of list.slice(0, reach === "lines" ? max : 15)) {
+  const direct = i.journeys.filter((j) => j.reach === "lines");
+  if (direct.length) {
+    out.push("", `Affected (${REACH_TEXT.lines}):`);
+    for (const j of direct.slice(0, max)) {
       out.push(`- ${j.name} [${j.id}]`);
-      if (reach !== "lines") continue;
       const steps = j.steps.filter((s) => s.reach === "lines");
       if (steps.length) out.push(`    steps: ${steps.map((s) => s.label).join("; ")}`);
       for (const r of j.rules) out.push(`    rule: ${r}`);
     }
-    const more = list.length - (reach === "lines" ? max : 15);
-    if (more > 0) out.push(`- ...and ${more} more`);
+    if (direct.length > max) out.push(`- ...and ${direct.length - max} more`);
   }
+  if (i.links?.length) out.push("", "New links between business areas, seen in the code:", ...i.links.slice(0, 10).map((l) => `- ${linkLine(l)} (${l.file})`));
+  const { shown, more } = maybes(i);
+  if (shown.length) out.push("", "Possibly affected, closest first:", ...shown.map((j) => `- ${j.name} [${j.id}]: ${REACH_TEXT[j.reach]}`));
+  if (more) out.push(shown.length ? `- ...and ${more} more` : `\nPossibly affected: ${plural(more, "journey")} that run${more === 1 ? "s" : ""} in a part of the app that changed.`);
   const loose = i.traces.filter((t) => t.reach === "lines");
   if (loose.length) out.push("", `Code paths whose code changed: ${loose.slice(0, max).map((t) => `${t.name} [${t.id}]`).join("; ")}${loose.length > max ? `; ...and ${loose.length - max} more` : ""}`);
   if (i.unknown.length) {
-    out.push("", `Unknown: the map says nothing about ${plural(i.unknown.length, "changed file")}, so check them yourself:`);
+    out.push("", `Unknown: the map says nothing about ${plural(i.unknown.length, "changed code file")}, so check ${i.unknown.length === 1 ? "it" : "them"} yourself:`);
     for (const f of i.unknown.slice(0, 20)) out.push(`- ${f}`);
     if (i.unknown.length > 20) out.push(`- ...and ${i.unknown.length - 20} more`);
+    out.push(mapThese(i.unknown.length));
   }
+  const aside = asideLines(i);
+  if (aside.length) out.push("", ...aside);
   return out.join("\n");
 }
 
@@ -158,8 +204,11 @@ export function impactMarkdown(i: Impact): string {
       out.push("", "</details>");
     }
   }
-  const maybe = i.journeys.filter((j) => j.reach !== "lines");
-  if (maybe.length) out.push("", `<details><summary>Possibly affected: ${maybe.length}</summary>`, "", ...maybe.slice(0, 60).map((j) => `- ${mdSafe(j.name)} (${REACH_TEXT[j.reach]})`), ...(maybe.length > 60 ? [`- ...and ${maybe.length - 60} more`] : []), "", "</details>");
-  if (i.unknown.length) out.push("", `<details><summary>Not on the map: ${plural(i.unknown.length, "file")}. Check these yourself.</summary>`, "", ...i.unknown.slice(0, 60).map((f) => `- ${mdSafe(f)}`), ...(i.unknown.length > 60 ? [`- ...and ${i.unknown.length - 60} more`] : []), "", "</details>");
+  if (i.links?.length) out.push("", "New links between business areas, seen in the code:", "", ...i.links.slice(0, 10).map((l) => `- ${mdSafe(linkLine(l))}`));
+  const { shown, more } = maybes(i);
+  if (shown.length + more) out.push("", `<details><summary>Possibly affected: ${shown.length + more}</summary>`, "", ...shown.map((j) => `- ${mdSafe(j.name)} (${REACH_TEXT[j.reach]})`), ...(more ? [`- ${shown.length ? "...and " : ""}${more} ${shown.length ? "more" : "in a part of the app that changed"}`] : []), "", "</details>");
+  if (i.unknown.length) out.push("", `<details><summary>Not on the map: ${plural(i.unknown.length, "code file")}. Check ${i.unknown.length === 1 ? "it" : "these"} yourself.</summary>`, "", ...i.unknown.slice(0, 60).map((f) => `- ${mdSafe(f)}`), ...(i.unknown.length > 60 ? [`- ...and ${i.unknown.length - 60} more`] : []), "", mapThese(i.unknown.length), "", "</details>");
+  const aside = asideLines(i);
+  if (aside.length) out.push("", aside.join(" "));
   return `${out.join("\n")}\n`;
 }

@@ -4,7 +4,6 @@ import { businessStepsFor } from "../../../src/shared/sequence";
 import { processesUsingTrace } from "../../../src/shared/swimlane";
 import { edgeFamily } from "../arch/ArchitectureView";
 import { CodeRef } from "../components/CodeRef";
-import { MiniArch } from "./MiniArch";
 
 interface Props {
   map: FlowMap;
@@ -18,6 +17,18 @@ interface Props {
 
 function nameOf(map: FlowMap, id: string): string {
   return map.actors.find((a) => a.id === id)?.name ?? map.containers.find((c) => c.id === id)?.name ?? map.modules.find((m) => m.id === id)?.name ?? id;
+}
+
+/** The running parts a code path goes through, each once, in order. */
+function runsIn(map: FlowMap, trace: Trace): string[] {
+  const out: string[] = [];
+  for (const s of trace.steps)
+    for (const id of [s.from, s.to]) {
+      const c = map.modules.find((m) => m.id === id)?.container ?? id;
+      const name = map.containers.find((x) => x.id === c)?.name;
+      if (name && !out.includes(name)) out.push(name);
+    }
+  return out;
 }
 
 export function TraceInspector({ map, root, trace, step, onStep, onShowArchitecture, onOpenProcess }: Props) {
@@ -34,7 +45,8 @@ export function TraceInspector({ map, root, trace, step, onStep, onShowArchitect
             Step {step} of {trace.steps.length} · <span className={`fam-text-${edgeFamily(s.kind)}`}>{s.kind}</span>
             {s.async ? " · does not wait" : ""}
           </p>
-          <h2 className="panel-title">{s.label}</h2>
+          <h2 className="panel-title">{s.plain ?? s.label}</h2>
+          {s.plain ? <p className="muted mono small">{s.label}</p> : null}
           <p className="muted">
             {nameOf(map, s.from)} → {nameOf(map, s.to)}
           </p>
@@ -85,8 +97,11 @@ export function TraceInspector({ map, root, trace, step, onStep, onShowArchitect
             </p>
           </>
         ) : null}
-        <h3 className="subhead">Where this happens</h3>
-        <MiniArch map={map} traceId={trace.id} step={step} onOpen={onShowArchitecture} />
+        <h3 className="subhead">Runs in</h3>
+        <p className="body runs-in">{runsIn(map, trace).join(" → ")}</p>
+        <button type="button" className="link-btn" onClick={onShowArchitecture}>
+          Show it on the architecture picture
+        </button>
         {processes.length ? (
           <>
             <h3 className="subhead">
@@ -110,7 +125,7 @@ export function TraceInspector({ map, root, trace, step, onStep, onShowArchitect
                 <li key={i}>
                   <button type="button" className={`step-item${x.confidence === "likely" ? " is-likely" : ""}`} onClick={() => onStep(i + 1)}>
                     <span className="step-num">{i + 1}</span>
-                    <span className="step-text">{x.label}</span>
+                    <span className="step-text">{x.plain ?? x.label}</span>
                     <span className={`edge-kind fam-dot-${x.kind}`}>{x.kind}</span>
                   </button>
                 </li>

@@ -1,5 +1,6 @@
 import { createContext, useCallback, useContext, useEffect, useRef, useState, type CSSProperties, type KeyboardEvent, type PointerEvent, type ReactNode } from "react";
 import { isTypingTarget } from "../util";
+import { PeekCard, type Peek } from "./PeekCard";
 import { PanelLeftIcon, PanelRightIcon } from "./Icons";
 
 /** Space on the right of the canvas covered by the details drawer. */
@@ -67,11 +68,13 @@ interface Props {
   /** Opens the details when this number changes (the "Rules" chip). */
   openRight?: number;
   focus: boolean;
+  /** Shown beside the clicked box while the details are closed, so a click always shows something. */
+  peek?: Peek | null;
   children: ReactNode;
 }
 
 /** The three parts of a view: a list, the diagram, the details. Both side panels fold to a thin rail. */
-export function Workspace({ view, left, leftName, right, rightName = "Details", selection, openRight = 0, focus, children }: Props) {
+export function Workspace({ view, left, leftName, right, rightName = "Details", selection, openRight = 0, focus, peek, children }: Props) {
   const [panels, setPanels] = useState(() => readPanels(view));
   const width = useWindowWidth();
   const dockLeft = width >= DOCK_LEFT;
@@ -129,6 +132,10 @@ export function Workspace({ view, left, leftName, right, rightName = "Details", 
 
   const leftOpen = dockLeft ? panels.left.open : over === "left";
   const rightOpen = !!right && (dockRight ? panels.right.open : over === "right");
+  const [shut, setShut] = useState<string | null>(null);
+  useEffect(() => {
+    if (!selection) setShut(null);
+  }, [selection]);
   const style = { "--left-w": `${panels.left.width}px`, "--right-w": `${panels.right.width}px` } as CSSProperties;
   const drawer = rightOpen && !dockRight && !focus ? panels.right.width : 0;
 
@@ -139,6 +146,9 @@ export function Workspace({ view, left, leftName, right, rightName = "Details", 
           {left}
         </Panel>
         {children}
+        {peek && selection && right && (!rightOpen || focus) && shut !== selection ? (
+          <PeekCard peek={peek} selection={selection} onClose={() => setShut(selection)} onMore={focus ? undefined : () => (dockRight ? update("right", { open: true }) : setOver("right"))} />
+        ) : null}
         {right ? (
           <Panel side="right" name={rightName} open={rightOpen} over={!dockRight} width={panels.right.width} onToggle={() => toggle("right")} onResize={(w) => update("right", { width: w })}>
             {right}

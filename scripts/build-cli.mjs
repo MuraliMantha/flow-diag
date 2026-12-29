@@ -25,3 +25,19 @@ await build({
   define: { __FLOW_DIAG_VERSION__: JSON.stringify(pkg.version) },
   logLevel: "info",
 });
+
+// The page behind "flow-diag publish": one script and one stylesheet, put inside the page itself.
+await build({
+  entryPoints: { share: "ui/src/share.tsx" },
+  outdir: "dist/ui",
+  bundle: true,
+  platform: "browser",
+  format: "iife",
+  target: "es2022",
+  jsx: "automatic",
+  minify: true,
+  sourcemap: false,
+  legalComments: "none",
+  define: { "process.env.NODE_ENV": '"production"' },
+  logLevel: "info",
+});

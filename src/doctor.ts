@@ -2,6 +2,10 @@ import { promises as fs } from "node:fs";
 import { changesSinceMap } from "./changes.js";
 import { health } from "./shared/health.js";
 import { impactHeadline } from "./shared/impact.js";
+import { plainCoverage } from "./shared/plain.js";
+import { DECISION_TARGET, decisionLinks, missingRefusal } from "./shared/quality.js";
+import { readSpot } from "./spot.js";
+import { turnState } from "./turn.js";
 import { checkRefs } from "./refs.js";
 import { homeDir, readMap } from "./store.js";
 import { coverage } from "./status.js";
@@ -49,10 +53,18 @@ export async function doctor(root: string, port: number): Promise<Check[]> {
   );
   const cov = coverage(map);
   if (cov.total) out.push(cov.covered === cov.total ? { state: "ok", text: `All ${cov.total} entry points are explained` } : { state: "warn", text: `${cov.total - cov.covered} of ${cov.total} entry points are not explained`, fix: "run /flow-diag:map; it continues where it stopped" });
+  const plain = plainCoverage(map);
+  if (map.processes.length) out.push(plain.percent >= 90 ? { state: "ok", text: `${plain.percent}% is written in plain words` } : { state: "warn", text: `${plain.percent}% is written in plain words`, fix: "run /flow-diag:simplify in Claude Code; it continues where it stopped" });
+  const links = decisionLinks(map);
+  if (links.total) out.push(links.percent >= DECISION_TARGET ? { state: "ok", text: `${links.percent}% of the decisions are linked to code` } : { state: "warn", text: `${links.linked} of ${links.total} decisions are linked to code (${links.percent}%; aim for ${DECISION_TARGET}%)`, fix: "ask your agent to link the decisions listed by get_status to the code that makes them" });
+  const spot = (await readSpot(root)).last;
+  if (spot) out.push({ state: spot.right === spot.of ? "ok" : "warn", text: `Last spot check: ${spot.right} of ${spot.of} steps correct`, ...(spot.right === spot.of ? {} : { fix: "ask your agent to fix the wrong steps and check again" }) });
+  if ((await turnState(root))?.slow) out.push({ state: "warn", text: "The note after each turn needs more than a second here, so it stays silent", fix: "use 'flow-diag setup --git-hook' instead" });
   const [refs, changes] = await Promise.all([checkRefs(root, map), changesSinceMap(root, map)]);
   if (refs.noSource) out.push({ state: "warn", text: "None of the files the map points at are here", fix: "run this in the project's own folder" });
   else if (refs.stale.length) out.push({ state: "warn", text: `${refs.stale.length} of ${refs.checked} links to the code are out of date`, fix: "run 'flow-diag refresh'" });
-  else out.push({ state: "ok", text: `All ${refs.checked} links to the code work` });
+  if (!refs.noSource && refs.empty.length) out.push({ state: "warn", text: `${refs.empty.length} of ${refs.checked} links point at an empty line, a comment or a bracket`, fix: "run 'flow-diag check' for the list, and ask your agent to cite the right line" });
+  if (!refs.noSource && !refs.stale.length && !refs.empty.length) out.push({ state: "ok", text: `All ${refs.checked} links to the code work` });
   const h = health(changes, refs);
   if (refs.noSource) return out;
   if (!changes.tracked) out.push({ state: "warn", text: `${h.text}: ${changes.why!}`, fix: "keep the project in git to see what changed since the map was made" });
@@ -60,4 +72,28 @@ export async function doctor(root: string, port: number): Promise<Check[]> {
     out.push(h.state === "review" ? { state: "warn", text: `${h.text}. ${impactHeadline(changes.impact)}`, fix: "run /flow-diag:refresh in Claude Code" } : { state: "ok", text: h.text });
   }
   return out;
+}
+
+/** For a bug report in public: versions, counts and states. No names, paths, code or text of the project. */
+export async function problemReport(root: string): Promise<string> {
+  const got = await readMap(root).catch(() => ({ status: "unreadable" as const }));
+  const out = ["flow-diag problem report", `version: ${VERSION}`, `node: ${process.versions.node}`, `system: ${process.platform} ${process.arch}`, `map: ${got.status}`];
+  if (got.status === "invalid") out.push(`problems in the map: ${got.errors.length}`);
+  if (got.status === "ok") {
+    const { map } = got;
+    const cov = coverage(map);
+    const [refs, changes] = await Promise.all([checkRefs(root, map).catch(() => null), changesSinceMap(root, map).catch(() => null)]);
+    out.push(
+      `old format: ${got.migrated ? "yes" : "no"}`,
+      `stored as: ${got.split ? "many files" : "one file"}`,
+      ...(["actors", "containers", "domains", "modules", "edges", "processes", "traces", "inventory"] as const).map((k) => `${k}: ${map[k].length}`),
+      `entry points explained: ${cov.covered} of ${cov.total}`,
+      `plain words: ${plainCoverage(map).percent}%`,
+      `decisions linked to code: ${decisionLinks(map).percent}%`,
+      `journeys without an answer to a refusal: ${map.processes.filter((p) => missingRefusal(map, p)).length}`,
+      refs ? `links: ${refs.checked} checked, ${refs.stale.length} out of date, ${refs.empty.length} on an empty line${refs.noSource ? ", code not here" : ""}` : "links: could not be checked",
+      changes ? `changes: ${changes.tracked ? `${changes.impact.known.length} known, ${changes.impact.unknown.length} unknown, ${changes.impact.traces.filter((t) => t.reach === "lines").length} to re-read` : "not followed"}` : "changes: could not be checked",
+    );
+  }
+  return out.join("\n");
 }

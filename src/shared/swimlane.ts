@@ -4,7 +4,7 @@
  * last) and time runs top to bottom, so a long journey scrolls like a page.
  * The main path (first `next` of every node, first branch of every decision)
  * uses the first slot of its column; other branches go beside it. Ways that
- * only lead to a failure can be folded away. Boxes grow with their text: no
+ * leave the main path can be folded away. Boxes grow with their text: no
  * label is ever cut. Pure and dependency-free.
  */
 import { routeGrid, wrapText, type GridEdge, type GridItem } from "./grid-route.js";
@@ -51,11 +51,13 @@ export interface LaneEdge {
   tag?: { lines: string[]; x: number; y: number; w: number; h: number };
 }
 
-/** Failure paths hidden behind the step they leave from. */
+/** Ways off the main path, hidden behind the step they leave from. */
 export interface Fold {
   from: string;
   /** How many ways it can fail. */
   count: number;
+  /** How many other ways leave the main path here and carry on. */
+  others: number;
   /** All hidden nodes behind this step. */
   nodes: string[];
   /** Where the "+2 ways this can fail" button goes (its top centre). */
@@ -70,8 +72,10 @@ export interface SwimlaneLayout {
   lanes: Lane[];
   nodes: LaneNode[];
   edges: LaneEdge[];
-  /** Steps that have failure paths, hidden or not. */
+  /** Steps that have ways off the main path, hidden or not. */
   folds: Array<Fold & { open: boolean }>;
+  /** Where lines that lead to the same step come together. */
+  joins: Array<{ to: string; x: number; y: number }>;
   /** Node ids along the happy path, in order. */
   happyPath: string[];
 }
@@ -190,8 +194,43 @@ export function failurePaths(p: Process): Map<string, string[]> {
   return out;
 }
 
+/**
+ * Side branches by the main step they leave from: steps off the main path that
+ * carry on and rejoin it or end well.
+ */
+export function sidePaths(p: Process): Map<string, string[]> {
+  const byId = new Map(p.nodes.map((n) => [n.id, n]));
+  const main = happyPath(p);
+  const off = new Set([...main, ...[...failurePaths(p).values()].flat()]);
+  const out = new Map<string, string[]>();
+  for (const from of main) {
+    const found = new Set<string>();
+    const queue = nextOf(byId.get(from)!).map((w) => w.to);
+    while (queue.length) {
+      const id = queue.shift()!;
+      if (off.has(id) || found.has(id) || !byId.has(id)) continue;
+      found.add(id);
+      queue.push(...nextOf(byId.get(id)!).map((w) => w.to));
+    }
+    if (found.size) out.set(from, [...found]);
+  }
+  return out;
+}
+
+/** The steps to unfold so that this one is on the picture. */
+export function unfoldFor(p: Process, id: string): string[] {
+  const out: string[] = [];
+  const folds = [failurePaths(p), sidePaths(p)];
+  for (let at: string | undefined = id; at && out.length < p.nodes.length; ) {
+    const now: string = at;
+    at = folds.flatMap((m) => [...m]).find(([from, nodes]) => nodes.includes(now) && !out.includes(from))?.[0];
+    if (at) out.push(at);
+  }
+  return out;
+}
+
 export interface SwimlaneOptions {
-  /** Steps whose failure paths are shown; "all" (the default) folds nothing. */
+  /** Steps whose side branches and failure paths are shown; "all" (the default) folds nothing. */
   open?: "all" | ReadonlySet<string>;
 }
 
@@ -203,8 +242,10 @@ export function swimlaneLayout(map: FlowMap, p: Process, options: SwimlaneOption
 
   const failures = failurePaths(p);
   const isOpen = (from: string) => openFolds === "all" || openFolds.has(from);
-  const hidden = new Set([...failures.values()].flat());
-  for (const [from, nodes] of failures) if (isOpen(from)) for (const id of nodes) hidden.delete(id);
+  const sides = sidePaths(p);
+  const foldable = new Map([...new Set([...failures.keys(), ...sides.keys()])].map((from) => [from, [...(sides.get(from) ?? []), ...(failures.get(from) ?? [])]]));
+  const hidden = new Set([...foldable.values()].flat());
+  for (const [from, nodes] of foldable) if (isOpen(from)) for (const id of nodes) hidden.delete(id);
   const shown = p.nodes.filter((n) => !hidden.has(n.id));
 
   // Lane order: the starting actor, other people/callers, System, outside parties.
@@ -268,17 +309,22 @@ export function swimlaneLayout(map: FlowMap, p: Process, options: SwimlaneOption
     const a = nodeById.get(n.id)!;
     const ways = nextOf(n).filter((w, i, all) => nodeById.has(w.to) && all.findIndex((o) => o.to === w.to) === i);
     const main = [...ways].sort((p1, p2) => Math.abs(nodeById.get(p1.to)!.x - a.x) - Math.abs(nodeById.get(p2.to)!.x - a.x))[0];
-    let left = 0;
-    let right = 0;
+    // Every other way gets its own exit point, in the order of where it goes, so lines leave side by side.
+    const exit = new Map<string, number>();
+    for (const dir of [-1, 1]) {
+      const mine = ways.filter((w) => w !== main && (nodeById.get(w.to)!.x < a.x ? -1 : 1) === dir).sort((p1, p2) => (nodeById.get(p1.to)!.x - nodeById.get(p2.to)!.x) * dir);
+      const gap = Math.min(34, (a.w / 2 - 16) / Math.max(1, mine.length));
+      mine.forEach((w, i) => exit.set(w.to, dir * gap * (i + 1)));
+    }
     for (const w of ways) {
       const b = nodeById.get(w.to)!;
-      const side = w === main ? 0 : b.x < a.x ? -34 * ++left : 34 * ++right;
+      const side = exit.get(w.to) ?? 0;
       const labels = nextOf(n).filter((o) => o.to === w.to && o.when).map((o) => o.when!);
       links.push({
         id: `${a.id}>${b.id}`,
         from: a.id,
         to: b.id,
-        x1: a.x + Math.max(-a.w / 2 + 16, Math.min(a.w / 2 - 16, side)),
+        x1: a.x + side,
         x2: b.x,
         bundle: (incoming.get(b.id)?.size ?? 0) > 1 ? `to:${b.id}` : `${a.id}>${b.id}`,
         style: "down",
@@ -288,6 +334,9 @@ export function swimlaneLayout(map: FlowMap, p: Process, options: SwimlaneOption
       });
     }
   }
+
+  // A label below a step makes room for the "+2 other ways" button there.
+  const under = (from: string) => (openFolds !== "all" && foldable.has(from) ? LANE.fold + 4 : 0);
 
   // Branch labels sit just above the box they lead to; when several steps lead there, just below the step they leave.
   const tags = new Map<string, { lines: string[]; w: number; h: number; atSource: boolean }>();
@@ -299,11 +348,11 @@ export function swimlaneLayout(map: FlowMap, p: Process, options: SwimlaneOption
     const lines = wrapText(l.label, atSource ? 14 : LANE.tagChars);
     const tag = { lines, w: Math.max(...lines.map((t) => t.length)) * 6.8 + 16, h: lines.length * LANE.tagLine + 6, atSource };
     tags.set(l.id, tag);
-    if (atSource) above[nodeById.get(l.from)!.row + 1] = Math.max(above[nodeById.get(l.from)!.row + 1] ?? 0, tag.h + 8);
+    if (atSource) above[nodeById.get(l.from)!.row + 1] = Math.max(above[nodeById.get(l.from)!.row + 1] ?? 0, tag.h + 8 + under(l.from));
     else below[nodeById.get(l.to)!.row] = Math.max(below[nodeById.get(l.to)!.row] ?? 0, tag.h + 14);
   }
-  // Room for the "+2 ways this can fail" button under a step.
-  for (const from of failures.keys()) {
+  // Room for the "+2 other ways" button under a step.
+  for (const from of foldable.keys()) {
     const n = nodeById.get(from);
     if (n) above[n.row + 1] = Math.max(above[n.row + 1] ?? 0, LANE.fold + 8);
   }
@@ -329,22 +378,39 @@ export function swimlaneLayout(map: FlowMap, p: Process, options: SwimlaneOption
       ...(t
         ? {
             tag: t.atSource
-              ? { lines: t.lines, x: l.x1 + (l.x1 < a.x ? -t.w / 2 + 10 : l.x1 > a.x ? t.w / 2 - 10 : 0), y: a.y + a.h / 2 + 6 + t.h / 2, w: t.w, h: t.h }
+              ? { lines: t.lines, x: l.x1 + (l.x1 < a.x ? -t.w / 2 + 10 : l.x1 > a.x ? t.w / 2 - 10 : 0), y: a.y + a.h / 2 + 6 + under(l.from) + t.h / 2, w: t.w, h: t.h }
               : { lines: t.lines, x: b.x, y: b.y - b.h / 2 - 12 - t.h / 2, w: t.w, h: t.h },
           }
         : {}),
     };
   });
 
-  const folds = [...failures].flatMap(([from, list]) => {
+  const folds = [...foldable].flatMap(([from, list]) => {
     const n = placed.get(from);
-    if (!n) return [];
-    const count = Math.max(1, list.filter((id) => byId.get(id)!.type === "failure").length);
-    return [{ from, count, nodes: list, x: n.x + n.w / 2, y: n.y + n.h / 2 + 4, open: isOpen(from) }];
+    // Opened from another step already: nothing is hidden here.
+    if (!n || (!isOpen(from) && list.every((id) => !hidden.has(id)))) return [];
+    const failing = failures.get(from) ?? [];
+    const side = new Set(sides.get(from) ?? []);
+    const count = failing.length ? Math.max(1, failing.filter((id) => byId.get(id)!.type === "failure").length) : 0;
+    const others = side.size ? new Set(nextOf(byId.get(from)!).map((w) => w.to).filter((id) => side.has(id))).size : 0;
+    return [{ from, count, others, nodes: list, x: n.x + n.w / 2, y: n.y + n.h / 2 + 4, open: isOpen(from) }];
   });
 
-  return { width: x, height: top + grid.height + 24, headerHeight: LANE.header, lanes, nodes, edges, folds, happyPath: happy };
+  const joins = [...incoming].flatMap(([to, from]) => {
+    if (from.size < 2) return [];
+    const corners = edges.filter((e) => e.to === to && e.points.length > 2).map((e) => e.points.at(-2)!);
+    return corners.length ? [{ to, x: corners[0]!.x, y: Math.max(...corners.map((c) => c.y)) }] : [];
+  });
+
+  return { width: x, height: top + grid.height + 24, headerHeight: LANE.header, lanes, nodes, edges, folds, joins, happyPath: happy };
 }
+
+/** What the button of a fold says. */
+export const foldText = (f: { count: number; others: number }): string => {
+  const fails = `${f.count} way${f.count === 1 ? "" : "s"} this can fail`;
+  if (!f.others) return `+${fails}`;
+  return `+${f.others} other way${f.others === 1 ? "" : "s"}${f.count ? `, ${f.count} can fail` : ""}`;
+};
 
 /** The outline of a step: round ends for start, end and wait; pointed sides for a decision. */
 export function nodePath(n: Pick<LaneNode, "type" | "x" | "y" | "w" | "h">): string {

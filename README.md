@@ -57,20 +57,21 @@ your agent ──MCP──► flow-diag mcp ──writes──► <project>/.flo
                           └──starts/focuses──► viewer (127.0.0.1:4319) ◄── browser
 ```
 
-1. The MCP server gives the agent fifteen tools and a `map_project` prompt that walk it through eight phases (context, containers, domains, modules, inventory, traces, processes, check):
+1. The MCP server gives the agent nineteen tools and a `map_project` prompt that walk it through eight phases (context, containers, domains, modules, inventory, traces, processes, check):
    - `get_status` says which phase is incomplete, the coverage per area and what to do next, so every run resumes instead of starting over.
    - `save_architecture` saves actors, containers, domains, modules and edges, merged by id.
    - `save_inventory` records every entry point, one area at a time; `ignore_entries` marks health checks and debug routes.
    - `save_trace` saves one technical trace and the inventory entries it covers; `save_process` saves one business process.
    - `get_map` reads the map or one section; `delete` removes items and refuses while something still uses them; `check_refs` finds stale code references; `open_map` shows the map; `export` returns a Mermaid diagram or writes `.flow-diag/export/ARCHITECTURE.md`.
-   - `refresh_links` moves links whose code moved; `impact` says what a change affects, or what changed since the map; `mark_checked` records code paths that are still right; `explain` answers "what is this?" from the map.
+   - `refresh_links` moves links whose code moved; `impact` says what a change affects, or what changed since the map; `mark_checked` records code paths that are still right; `explain` answers "what is this?" from the map, rules first.
+   - `get_plain_todo` and `save_plain` write the plain words; `spot_check` has 10 random steps read again and scored; `setup` offers to add instructions for your agent, and writes them only after your yes.
 2. The tools enforce the order: a trace needs the architecture first, a process needs a trace in its area. Every write is validated (ids exist, steps join real boxes, process graphs are well formed, no code names in business labels) and written atomically; an unchanged save leaves the file untouched.
 3. `open_map` starts the viewer if it is not running (it keeps running after the agent session ends), focuses the open tab on the requested trace or box, or opens a new tab if none is connected.
 4. One viewer serves all your projects; switch between them in the top bar.
 
 The map format is documented in [docs/map-format.md](docs/map-format.md). Maps written by 0.x are upgraded automatically. Commit `.flow-diag/map.json` so teammates can explore the architecture without running an agent.
 
-> `1.0.0-rc.3` is the third release candidate for 1.0: a Simple view without any code words, saving that never loses work, undo, and links that no longer raise false alarms.
+> `1.0.0-rc.4` is the fourth release candidate for 1.0: impact that gives the answer first, simpler pictures, a spot check with a score, maps that merge in git, and a page you can share.
 
 ## CLI
 
@@ -88,8 +89,13 @@ flow-diag impact [files...] [--base <rev> | --commit <rev>]     what a change af
 flow-diag explain <topic, file or endpoint>                     journeys, rules and code behind it
 flow-diag refresh [--yes]                                       repair links whose code moved (preview without --yes)
 flow-diag check [--ci] [--strict]                               is the map valid and up to date?
-flow-diag doctor                                                find common problems and how to fix them
-flow-diag setup [--git-hook] [--yes]                            tell your agent about the map; optional git hook
+flow-diag before <journey>                                      rules, files and failure cases, to paste into any agent
+flow-diag doctor [--report]                                     find common problems; or a report without code or names
+flow-diag setup [--git-hook | --turn-note] [--yes]              tell your agent about the map; optional notes
+flow-diag undo                                                  put back the version before the last save
+flow-diag split | join                                          one file per journey and code path, or one file again
+flow-diag publish [--out <file>]                                one web page to share, in everyday words
+flow-diag export --format json                                  print the whole map as one file
 ```
 
 | Environment variable | Purpose |
@@ -105,6 +111,7 @@ Nothing runs by itself unless you ask for it.
 - **After code changes**, run `/flow-diag:refresh`. It moves links whose code moved, then re-reads only the code paths whose code changed.
 - **Before you finish a change**, run `flow-diag impact` or `/flow-diag:impact`. "Affected" means the function behind a step changed. "Possibly affected" means the same file or module changed. Changed files the map does not know are always listed.
 - **In your agent**: `flow-diag setup` shows a short note for CLAUDE.md or AGENTS.md; `--yes` adds it.
+- **After each turn** (Claude Code plugin, off by default): `flow-diag setup --turn-note` shows one line with the journeys affected. It uses no AI and is silent when nothing is affected.
 - **Undo**: `flow-diag undo` puts back the version before the last save. The last 20 are kept on your computer, not in git.
 - **In CI**: `npx flow-diag@next check --ci` fails on an invalid map or outdated links.
 
@@ -128,6 +135,16 @@ jobs:
 
 It runs in your own CI and needs a committed `.flow-diag/map.json`. Pull requests from forks may not comment, so there the result is in the job summary.
 
+## Sharing the map
+
+**In a team.** `flow-diag split` stores one file per journey and code path. Two branches that change different things then merge by themselves, and a review shows only what changed. If two branches change the same journey, git asks you to choose, as with code. `flow-diag join` makes one file again. Commit the whole `.flow-diag` folder; what is personal (`local/`) stays out of git by itself. Everyone needs `1.0.0-rc.4` or newer.
+
+**Outside the team.** `flow-diag publish` makes one web page with the Simple view: no code, no file names, no links to code. It first looks for keys, internal addresses and personal data. With a key in the text it writes nothing; anything else you can allow with `--anyway`. Read the page before you send it: no check finds everything. Nothing is uploaded.
+
+## Privacy
+
+Everything runs on your computer. The viewer answers only to your own browser (`127.0.0.1`), so nobody else on your network can open it, and it makes no network calls. The only thing that reads your code is the agent you already use.
+
 ## The viewer
 
 **Home** says what the app does in plain words: the journeys to read first (one per business area; those a person starts come first, then those that cover the most entry points), what the app is built from, its business areas, and anything worth a look, such as changes since the last commit. It is built from the saved map only. The first visit offers a four-step tour; `?` brings it back, with the list of keys and words.
@@ -143,13 +160,13 @@ It runs in your own CI and needs a committed `.flow-diag/map.json`. Pull request
 
 Double-click a box with › to open it; the breadcrumb or `Backspace` goes back up. Lines are merged per pair and kind ("queue · 23") and are thicker when more code paths use them. Selecting a box fades everything it does not talk to; the details panel lists its connections, journeys, code paths and entry points. Every screen has its own URL.
 
-**Journeys** (business processes) read from top to bottom, with one column per person plus System. Labels are never cut. Ways a journey can fail start folded ("+2 ways this can fail"); open one, or all with **Failures**. Decisions are six-sided boxes with labelled branches. Click a step and "How it works" leads to the code behind it. Play walks the normal path; pick a branch at a decision to play that one instead.
+**Journeys** (business processes) read from top to bottom, with one column per person plus System. Labels are never cut. Other ways through start folded ("+2 other ways, 1 can fail"); open one, or all with **Every way**. A clicked box shows a small card with the code and parts behind it. Decisions are six-sided boxes with labelled branches. Click a step and "How it works" leads to the code behind it. Play walks the normal path; pick a branch at a decision to play that one instead. **Before you change this** copies the rules, files and failure cases of the journey for your agent.
 
 **Simple and Technical.** The viewer opens in **Simple**: what the app is, who uses it, what each of them can do, every journey as a numbered list beside its picture, and the parts of the app as about eight boxes. No code names, addresses or technology names. **Technical** (top right) shows everything described below. The choice is remembered and keeps your place. Text for the Simple view is written by your agent with `/flow-diag:simplify`; until then simple standard sentences are shown.
 
-**Code paths** (technical traces) shows how a journey works in the code: one column per person, running part or module, and one arrow per step. Requests are solid, work handed over for later is dashed, `likely` steps are dotted with a badge, answers come back as dashed return arrows, and `condition` steps sit in an "only when" frame. The details panel shows the action, code links that open in VS Code, the matching step in the journey, and a small picture of where it happens. **Show** next to a code link shows those lines: only lines the map points at, inside the project, never `.env` or key files.
+**Code paths** (technical traces) shows how a journey works in the code: one column per person, running part or module, and one arrow per step. Requests are solid, work handed over for later is dashed, `likely` steps are dotted with a badge, answers come back as dashed return arrows, and `condition` steps sit in an "only when" frame. The details panel shows the action, code links that open in VS Code, the matching step in the journey, and where it runs. **Show** next to a code link shows those lines: only lines the map points at, inside the project, never `.env` or key files.
 
-**Starting points** (inventory) lists every page, endpoint, job and webhook with its area, module, code paths and status (explained, not explained, ignored, outdated link), sortable and filterable, with coverage per area on top.
+**Starting points** (inventory) lists every page, endpoint, job and webhook by business area, in a plain sentence where one is written, with its module, code paths and status (explained, not explained, ignored, outdated link), sortable and filterable, with coverage per area on top.
 
 **Panels**: both side panels fold to a thin rail (`[` and `]`) and can be resized; the choice is remembered per view. Below 1400 pixels the details open over the diagram when you select something. `F` shows only the diagram.
 

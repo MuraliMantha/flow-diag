@@ -288,10 +288,27 @@ export function ArchitectureView({ map, graph, selected, selectedEdge, onSelect,
 
   const hint = (n: ArchNode) => (n.drill ? `Double-click to see ${n.drill.level === 1 ? "what runs" : n.drill.level === 2 ? "its business areas" : "its code modules"}` : undefined);
   const openLevel = (n: ArchNode) => n.drill && onNavigate(n.drill.level, n.drill.focus);
+  // The first click can open the details and move the picture, so the second one may land beside the box.
+  // A double-click belongs to the box that was clicked first.
+  const first = useRef<{ id: string; x: number; y: number } | null>(null);
+  const onClickCapture = (e: MouseEvent) => {
+    const was = first.current;
+    if (e.detail === 2 && was && Math.abs(e.clientX - was.x) < 6 && Math.abs(e.clientY - was.y) < 6) {
+      first.current = null;
+      const n = graph.nodes.find((x) => x.id === was.id);
+      if (n?.drill) {
+        e.stopPropagation();
+        openLevel(n);
+      }
+      return;
+    }
+    const id = (e.target as Element).closest("button")?.closest<HTMLElement>("[data-box]")?.dataset.box;
+    first.current = id && e.detail === 1 ? { id, x: e.clientX, y: e.clientY } : null;
+  };
 
   return (
     <div className="canvas arch-canvas" ref={canvasRef} data-ready={result?.graph === graph ? "1" : "0"} aria-busy={result?.graph !== graph}>
-      <div ref={pz.viewportRef} className="canvas-viewport" {...pz.handlers} onClick={onBackground} role="region" aria-label="Architecture map">
+      <div ref={pz.viewportRef} className="canvas-viewport" {...pz.handlers} onClickCapture={onClickCapture} onClick={onBackground} role="region" aria-label="Architecture map">
         {lay ? (
           <div className="canvas-center" style={{ paddingRight: drawer }}>
             <div style={{ width: lay.width * pz.zoom, height: lay.height * pz.zoom + 56 }}>
@@ -314,7 +331,6 @@ export function ArchitectureView({ map, graph, selected, selectedEdge, onSelect,
                         type="button"
                         className="arch-group-head"
                         onClick={() => onSelect(selected === b.id ? null : b.id)}
-                        onDoubleClick={() => openLevel(b.node)}
                         title={hint(b.node)}
                       >
                         <KindIcon name={iconKey(b.node.type, b.node.kind)} size={14} />
@@ -380,7 +396,6 @@ export function ArchitectureView({ map, graph, selected, selectedEdge, onSelect,
                           onSelectEdge(null);
                           onSelect(isSel ? null : n.id);
                         }}
-                        onDoubleClick={() => openLevel(n)}
                         onKeyDown={nodeKey(n)}
                         aria-pressed={isSel}
                         aria-label={`${n.name}${n.sub ? `, ${n.sub}` : ""}${marks?.get(n.id) ? `, ${marks.get(n.id) === "added" ? "new" : marks.get(n.id)}` : ""}, ${n.type === "container" ? n.kind : n.type}, ${degree.get(n.id) ?? 0} connections${n.drill ? ". Press Enter again to open." : ""}`}

@@ -1,11 +1,11 @@
 import { useLayoutEffect, useMemo, useRef, useState } from "react";
-import { partsPicture } from "../../../src/shared/parts";
+import { mainRoute, partsPicture } from "../../../src/shared/parts";
 import type { FlowMap } from "../../../src/shared/schema";
 import { iconKey, KindIcon } from "../arch/KindIcon";
 
 const ROWS = ["Who uses it", "What they see", "What does the work", "What it needs"];
 
-/** About eight boxes. Lines appear for the box you click, never all at once. */
+/** At most eight boxes, with the main route from person to data. The other lines appear for the box you click. */
 export function SimpleParts({ map }: { map: FlowMap }) {
   const [all, setAll] = useState(false);
   const { boxes, lines } = useMemo(() => partsPicture(map, all), [map, all]);
@@ -14,7 +14,7 @@ export function SimpleParts({ map }: { map: FlowMap }) {
   const [picked, setPicked] = useState<string | null>(null);
   const sel = boxes.find((b) => b.id === picked) ?? null;
   const names = new Map(boxes.map((b) => [b.id, b.name]));
-  const mine = sel ? lines.filter((l) => l.from === sel.id || l.to === sel.id) : [];
+  const mine = sel ? lines.filter((l) => l.from === sel.id || l.to === sel.id) : all ? [] : mainRoute(boxes, lines);
   const near = new Set(mine.flatMap((l) => [l.from, l.to]));
   const area = useRef<HTMLDivElement>(null);
   const [drawn, setDrawn] = useState<Array<{ id: string; d: string }>>([]);
@@ -109,7 +109,7 @@ export function SimpleParts({ map }: { map: FlowMap }) {
                 </dl>
               </>
             ) : null}
-            {mine.length ? (
+            {sel && mine.length ? (
               <>
                 <h3>What it works with</h3>
                 <ul>

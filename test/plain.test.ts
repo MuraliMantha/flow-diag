@@ -4,7 +4,7 @@ import { describe, it } from "node:test";
 import { OpError, savePlain, saveProcess, saveTrace } from "../src/ops.js";
 import { health } from "../src/shared/health.js";
 import { homeRoles } from "../src/shared/home.js";
-import { partsPicture } from "../src/shared/parts.js";
+import { mainRoute, partsPicture } from "../src/shared/parts.js";
 import { codeInPlain, jargonIn, plainCoverage, plainTodo, simplify } from "../src/shared/plain.js";
 import { failuresAt, readSteps } from "../src/shared/read.js";
 import { validateMap, type FlowMap, type Process } from "../src/shared/schema.js";
@@ -38,7 +38,10 @@ describe("plain words", () => {
       ];
       assert.deepEqual(texts.filter((t) => codeInPlain(t)), []);
       assert.equal(new Set(p.containers.map((c) => c.name)).size, p.containers.length, "every part has its own name");
-      assert.ok(partsPicture(p, false).boxes.length <= 9);
+      const few = partsPicture(p, false);
+      assert.ok(few.boxes.length <= 8);
+      const route = mainRoute(few.boxes, few.lines);
+      assert.ok(route.length <= 3 && route.every((l) => few.lines.includes(l)));
     }
   });
 

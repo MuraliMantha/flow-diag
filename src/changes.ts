@@ -4,6 +4,7 @@ import path from "node:path";
 import { changesSince, commitBefore, filesAt, findRepos, git, headOf, isRevision, movedLine, repoOf, type FileChange } from "./git.js";
 import { blockAt, CodeFile, compare, markOf, meaningful, printsOf, type Load } from "./fingerprint.js";
 import { symbolsIn } from "./refs.js";
+import { newLinks } from "./links.js";
 import { parseRef } from "./shared/ref.js";
 import { impactOf, refFile, type Impact } from "./shared/impact.js";
 import type { FlowMap } from "./shared/schema.js";
@@ -34,7 +35,7 @@ export interface Changes {
 
 /** What the first commit of a repository is compared with. */
 const EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
-const NOTHING: Impact = { known: [], unknown: [], journeys: [], traces: [] };
+const NOTHING: Impact = { known: [], unknown: [], tests: [], other: [], journeys: [], traces: [] };
 
 async function textAt(root: string, repos: string[], file: string, commit?: string): Promise<string[] | null> {
   try {
@@ -72,7 +73,7 @@ export async function traceMark(root: string, map: FlowMap, id: string, cache = 
 }
 
 /** Work out what a set of file changes does to the map. */
-export async function impactOfChanges(root: string, map: FlowMap, files: FileChange[], opts: { repos: string[]; to?: string; from?: (repo: string) => string | undefined; skip?: ReadonlySet<string>; verdict?: ReadonlyMap<string, ReadonlySet<string>> } = { repos: [] }): Promise<Impact> {
+export async function impactOfChanges(root: string, map: FlowMap, files: FileChange[], opts: { repos: string[]; to?: string; from?: (repo: string) => string | undefined; skip?: ReadonlySet<string>; verdict?: ReadonlyMap<string, ReadonlySet<string>>; links?: boolean } = { repos: [] }): Promise<Impact> {
   const by = new Map<string, FileChange>();
   for (const c of files) {
     by.set(c.file, c);
@@ -139,7 +140,12 @@ export async function impactOfChanges(root: string, map: FlowMap, files: FileCha
   // A renamed file counts once, under its new name.
   const alias = new Map(files.flatMap((c) => (c.from ? [[c.from, c.file] as const] : [])));
   const seen = new Set(known.known.map((f) => alias.get(f) ?? f));
-  return { ...known, known: list.filter((f) => seen.has(f)), unknown: list.filter((f) => !seen.has(f)) };
+  const now = (l: string[]) => [...new Set(l.map((f) => alias.get(f) ?? f))].filter((f) => list.includes(f) && !seen.has(f));
+  const tests = now(known.tests);
+  const other = now(known.other).filter((f) => !tests.includes(f));
+  const aside = new Set([...tests, ...other]);
+  const links = opts.links ? await newLinks(root, map, files, (f) => texts.get(f) ?? textAt(root, opts.repos, f, opts.to)) : [];
+  return { ...known, known: list.filter((f) => seen.has(f)), unknown: list.filter((f) => !seen.has(f) && !aside.has(f)), tests, other, ...(links.length ? { links } : {}) };
 }
 
 /**
@@ -253,7 +259,7 @@ export async function changesFor(root: string, map: FlowMap, pick: { base?: stri
   }
   if (failed.length === repos.length) throw new Error(`Git does not know '${pick.commit ?? pick.base ?? "HEAD"}' in this project.`);
   files.sort((a, b) => a.file.localeCompare(b.file));
-  return { tracked: true, files, impact: await impactOfChanges(root, map, files, { repos, from: (r) => starts.get(r), ...(to ? { to } : {}) }) };
+  return { tracked: true, files, impact: await impactOfChanges(root, map, files, { repos, links: true, from: (r) => starts.get(r), ...(to ? { to } : {}) }) };
 }
 
 type Checked = NonNullable<FlowMap["checked"]>;

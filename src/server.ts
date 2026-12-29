@@ -6,6 +6,7 @@ import {
   forgetProject,
   listProjects,
   mapPath,
+  mapStamp,
   readMap,
   withMap,
   writeMap,
@@ -140,7 +141,7 @@ export async function startServer(options: ServerOptions): Promise<ViewerServer>
   // platform and file system, unlike fs.watch. It only runs while a browser
   // tab is connected.
   let lastSignature = "";
-  const lastMtimes = new Map<string, number>();
+  const lastStamps = new Map<string, string>();
   let pollTimer: NodeJS.Timeout | null = null;
 
   function broadcast(event: string, data: unknown): void {
@@ -157,15 +158,10 @@ export async function startServer(options: ServerOptions): Promise<ViewerServer>
     }
     await Promise.all(
       projects.map(async (p) => {
-        let mtime = 0;
-        try {
-          mtime = (await fs.stat(mapPath(p.root))).mtimeMs;
-        } catch {
-          mtime = 0;
-        }
-        const previous = lastMtimes.get(p.id);
-        if (previous !== undefined && previous !== mtime) broadcast("map", { projectId: p.id });
-        lastMtimes.set(p.id, mtime);
+        const stamp = await mapStamp(p.root).catch(() => "");
+        const previous = lastStamps.get(p.id);
+        if (previous !== undefined && previous !== stamp) broadcast("map", { projectId: p.id });
+        lastStamps.set(p.id, stamp);
       }),
     );
   }

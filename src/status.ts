@@ -1,4 +1,5 @@
 import { MIGRATION_NOTE } from "./shared/migrate.js";
+import { DECISION_TARGET, decisionLinks, missingRefusal } from "./shared/quality.js";
 import { codeInLabel, entryKey, type FlowMap, type InventoryEntry } from "./shared/schema.js";
 
 /**
@@ -141,6 +142,10 @@ export function lint(map: FlowMap): string[] {
   }
   const twice = map.traces.flatMap((t) => t.steps.flatMap((s, i) => (s.code && new Set(s.code).size < s.code.length ? [`${t.id} step ${i + 1}`] : [])));
   if (twice.length) warnings.push(`${twice.length} step(s) list the same line twice (an old link repair could do this): read the code again and save the trace with the right lines: ${twice.slice(0, 12).join(", ")}${twice.length > 12 ? ", ..." : ""}`);
+  const links = decisionLinks(map);
+  if (links.percent < DECISION_TARGET) warnings.push(`${links.linked} of ${links.total} decisions are linked to code (${links.percent}%, aim for ${DECISION_TARGET}%). Set implementedBy to the step whose code decides: ${links.missing.slice(0, 8).map((m) => `${m.process}/${m.node}`).join(", ")}${links.missing.length > 8 ? ", ..." : ""}`);
+  const unanswered = map.processes.filter((p) => missingRefusal(map, p));
+  if (unanswered.length) warnings.push(`${unanswered.length} process(es) involve payment, sign-in, permission or an outside service but have no failure end. What happens when this is refused? ${unanswered.slice(0, 8).map((p) => p.id).join(", ")}${unanswered.length > 8 ? ", ..." : ""}`);
   const camel = /\b[A-Z][a-z0-9]+(?:[A-Z][a-z0-9]+)+\b/;
   for (const p of map.processes) {
     for (const n of p.nodes) {

@@ -13,6 +13,7 @@ import {
   type Process,
   type Trace,
 } from "./shared/schema.js";
+import { missingRefusal, titlesSlipped, tooManyCore } from "./shared/quality.js";
 import { codeInPlain, plainAdvice } from "./shared/plain.js";
 
 /**
@@ -282,6 +283,7 @@ export function saveTrace(map: FlowMap, input: TraceInput): Change {
   if (hops.length > 0 && hops.every((s) => s.kind === "call")) {
     warnings.push(`trace ${trace.id}: every hop is 'call'; use http, queue, webhook, db... where the hop crosses a boundary`);
   }
+  if (titlesSlipped(trace.steps)) warnings.push(`trace ${trace.id}: most step titles (label) name what the step before or after does. A title names what its own step does, not what the previous step passed on; move them by one`);
   return { map: { ...map, traces }, added, updated, warnings };
 }
 
@@ -318,10 +320,18 @@ export function saveProcess(map: FlowMap, process: Process): Change {
   if (!process.nodes.some((n) => (n.implementedBy ?? []).length > 0)) {
     warnings.push(`process ${full.id} links to no trace steps; set implementedBy on its steps so readers can open "How it works"`);
   }
-  if (!process.nodes.some((n) => n.type === "failure") && process.nodes.some((n) => n.type === "decision")) {
+  const refused = missingRefusal(map, full);
+  if (refused) warnings.push(`process ${full.id} involves ${refused} but has no 'failure' end. What happens when this is refused? Read the code and add it`);
+  else if (!process.nodes.some((n) => n.type === "failure") && process.nodes.some((n) => n.type === "decision")) {
     warnings.push(`process ${full.id} has a decision but no 'failure' end; add what happens when it goes wrong`);
   }
-  return { map: { ...map, processes }, added, updated, warnings };
+  // A failure right after a linked decision is explained by that code.
+  const told = new Set(full.nodes.filter((n) => n.implementedBy?.length).flatMap((n) => (n.next ?? []).map((x) => (typeof x === "string" ? x : x.to))));
+  const loose = full.nodes.filter((n) => (n.type === "decision" || (n.type === "failure" && !told.has(n.id))) && !n.implementedBy?.length);
+  if (loose.length) warnings.push(`process ${full.id}: link the code that decides or refuses (implementedBy) for: ${loose.map((n) => n.id).join(", ")}`);
+  const next = { ...map, processes };
+  if (full.importance === 1) warnings.push(...tooManyCore(next, new Set([full.actor])));
+  return { map: next, added, updated, warnings };
 }
 
 // --- delete ----------------------------------------------------------------------
@@ -510,6 +520,8 @@ export function savePlain(map: FlowMap, input: PlainInput): Change {
     said(`${e.kind} ${e.name}`, e.plain);
     if (at) at.plain = e.plain;
   }
+  const core = new Set((input.importance ?? []).filter((i) => i.importance === 1).flatMap((i) => processes.get(i.process)?.actor ?? []));
+  if (core.size) warnings.unshift(...tooManyCore(next, core));
   if (errors.length) throw new OpError(errors.slice(0, 40));
   if (!count) throw new OpError(["Nothing to save: pass at least one of project, parts, domains, importance, nodes, steps or entries"]);
   return { map: next, added: [], updated: [`${count} plain text${count === 1 ? "" : "s"}`], warnings: warnings.slice(0, 30) };

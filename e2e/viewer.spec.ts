@@ -2,6 +2,8 @@ import AxeBuilder from "@axe-core/playwright";
 import { expect, test as base, type Page } from "@playwright/test";
 import { readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
+import { execFileSync } from "node:child_process";
+import { pathToFileURL } from "node:url";
 
 /** Every test fails on a script error, a console error or a blocked resource. */
 const test = base.extend<{ id: string }>({
@@ -53,12 +55,12 @@ for (const [name, query] of Object.entries(VIEWS)) {
       const walk = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
       while (walk.nextNode()) {
         const el = walk.currentNode.parentElement!;
-        if (!walk.currentNode.textContent!.trim() || !el.checkVisibility() || el.closest(".sr-only, script, style, .mini-arch")) continue;
+        if (!walk.currentNode.textContent!.trim() || !el.checkVisibility() || el.closest(".sr-only, script, style")) continue;
         const size = parseFloat(getComputedStyle(el).fontSize) * (el.closest(".canvas-content") ? zoom : 1);
         // Labels open at 11px or more; the small technical line under a name may be a little smaller.
         if (size < (el.closest(".canvas-content") ? 9 : 10.9)) small.push(`${size.toFixed(1)}px ${walk.currentNode.textContent}`);
       }
-      for (const el of document.querySelectorAll<HTMLElement>(".proc-node, .proc-node-label, .arch-node-name, .home-card, .view-tab")) {
+      for (const el of document.querySelectorAll<HTMLElement>(".proc-node, .proc-node-label, .arch-node-name, .seq-head, .home-card, .view-tab")) {
         if (el.scrollWidth > el.clientWidth + 1 || el.scrollHeight > el.clientHeight + 1) if (getComputedStyle(el).display !== "inline") cut.push(el.textContent!);
       }
       return { small, cut, sideways: document.documentElement.scrollWidth > innerWidth };
@@ -142,14 +144,47 @@ test("only the diagram, and back", async ({ page, id }) => {
   await expect(page.locator(".topbar")).toBeVisible();
 });
 
-test("failures start folded and open where they happen", async ({ page, id }) => {
+test("other ways start folded and open where they happen", async ({ page, id }) => {
   await go(page, id, "view=processes&process=journey-0");
   await expect(page.locator('[data-node="refused"]')).toHaveCount(0);
   await page.locator(".proc-fold").first().click();
   await expect(page.locator('[data-node="refused"]')).toBeVisible();
-  await page.getByRole("button", { name: "Failures", exact: true }).click();
+  await page.getByRole("button", { name: "Every way", exact: true }).click();
   await expect(page.locator('[data-node="expired"]')).toBeAttached();
   await expect(page.locator(".proc-fold")).toHaveCount(0);
+});
+
+test("a clicked box shows a card beside it when the details are closed", async ({ page, id }) => {
+  for (const [query, box, says] of [["view=processes&process=journey-0", '[data-node="save"]', "is saved"], ["view=traces&trace=trace-0", '[data-step="2"]', "The app takes care"], ["level=1", '[data-id="c:main-api"], .arch-node:has-text("Main API")', "Main API of the platform"]] as const) {
+    await go(page, id, query);
+    if (laptop(page)) {
+      await page.locator(box).first().click();
+      await page.getByRole("button", { name: "Hide details" }).first().click();
+      await expect(page.locator(".side-right .side-body")).toHaveCount(0);
+    } else {
+      if (await page.locator(".side-right .side-body").count()) await page.keyboard.press("]");
+      await page.locator(box).first().click();
+    }
+    const card = page.locator(".peek");
+    await expect(card).toContainText(says);
+    await page.waitForTimeout(450);
+    const [a, b] = [(await card.boundingBox())!, (await page.locator('.canvas-content [aria-pressed="true"]').first().boundingBox())!];
+    expect(a.x + a.width <= b.x + 1 || b.x + b.width <= a.x + 1 || a.y + a.height <= b.y + 1 || b.y + b.height <= a.y + 1, `${query}: the card leaves the box free`).toBe(true);
+    await card.getByRole("button", { name: "All details" }).click();
+    await expect(page.locator(".side-right .side-body")).toBeVisible();
+    await expect(card).toHaveCount(0);
+    await page.keyboard.press("Escape");
+  }
+});
+
+test("entry points read as sentences, by business area", async ({ page, id }) => {
+  await go(page, id, "view=inventory");
+  await expect(page.locator(".inv-group").first()).toContainText("Accounts & Sign-in");
+  await expect(page.locator(".inv-row .inv-plain").first()).toContainText("here.");
+  await page.locator(".inv-group button").first().click();
+  await expect(page.locator(".inv-group").nth(1)).toContainText("Billing");
+  await page.locator("main input[type=search]").fill("/177-1");
+  await expect(page.locator(".inv-row")).toHaveCount(1);
 });
 
 test("a link to a folded failure shows it", async ({ page, id }) => {
@@ -395,4 +430,39 @@ test("the top bar fits every common window, with the longest status", async ({ p
       expect(over, `${mode} at ${width} ${font}`).toBeLessThanOrEqual(0);
     }
   }
+});
+
+test("before you change this: the brief is shown and copied", async ({ page, id, context }) => {
+  await context.grantPermissions(["clipboard-read", "clipboard-write"]);
+  await go(page, id, "view=processes&process=journey-0");
+  if (laptop(page)) await page.keyboard.press("]");
+  await page.locator(".before-change > summary").click();
+  await expect(page.locator(".before-text")).toContainText("Rules that must stay true");
+  await page.locator(".before-change button").click();
+  await expect(page.locator(".before-change [role=status]")).toHaveText("Copied");
+  expect(await page.evaluate(() => navigator.clipboard.readText())).toContain("# Before you change:");
+});
+
+test("the shared page works as a file, without a server or any request", async ({ page, id, request }, info) => {
+  const { projects } = (await (await request.get("/api/projects")).json()) as { projects: Array<{ id: string; root: string }> };
+  const file = info.outputPath("share.html");
+  execFileSync(process.execPath, ["dist/cli.js", "publish", "--anyway", "--project", projects.find((p) => p.id === id)!.root, "--out", file], { stdio: "pipe" });
+  const asked: string[] = [];
+  page.on("request", (r) => asked.push(r.url()));
+  await page.goto(pathToFileURL(file).href);
+  await page.locator(".home-card").first().click();
+  await expect(page.locator(".read-step").first()).toBeVisible();
+  await expect(page.locator(".proc-node").first()).toBeVisible();
+  await page.locator(".read-step").first().click();
+  await expect(page.getByText("See the technical details")).toHaveCount(0);
+  const check = async () => expect((await new AxeBuilder({ page }).withTags(["wcag2a", "wcag2aa", "wcag21aa"]).analyze()).violations.map((v) => v.id)).toEqual([]);
+  await check();
+  await page.getByRole("button", { name: "How it is built" }).first().click();
+  await expect(page.locator(".part").first()).toBeVisible();
+  await check();
+  await page.goBack();
+  await expect(page.locator(".read-step").first()).toBeVisible();
+  expect(asked.filter((u) => !u.startsWith("file:") && !u.startsWith("data:"))).toEqual([]);
+  expect(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth)).toBe(false);
+  await page.screenshot({ path: info.outputPath("share.png") });
 });

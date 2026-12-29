@@ -1,5 +1,48 @@
 # Changelog
 
+## 1.0.0-rc.4
+
+Answers you can use on a busy day, simpler pictures, proof that the map is right, and maps that a team can share. Existing maps keep working.
+
+### Impact
+
+- **The answer comes first**: "This change affects 2 journeys: ... Check that: <the rules>".
+- **Tests, documents, styles and generated files no longer count as unknown.** A project can add its own patterns (`project.ignore`).
+- **New links between business areas** are reported when a change adds one. It never says that a change is safe.
+
+### Pictures
+
+- **Journeys**: the main path first. Other ways through fold into one button ("+2 other ways, 1 can fail") and rejoin where they meet. "What do the lines mean?" explains the rest. The button for all of them is now **Every way**.
+- **A small card** beside the box you click, also when the details are closed.
+- **How it is built**: at most eight boxes, with the main route from person to data already drawn.
+- **Code paths** say each step in a plain sentence, with the code name under it. Names at the top are never cut.
+- **Starting points** are grouped by business area, plain sentence first. Internal upkeep is folded at the end.
+
+### For your agent
+
+- **`explain`** gives the rules first, then the code, in about 1,500 tokens at most.
+- **"Before you change this"** on each journey, or `flow-diag before <journey>`: rules, files and failure cases to paste into any agent.
+- **`setup` tool**: at the end of mapping the agent offers to add its instructions, shows the exact text, and writes only after your yes.
+- **A note after each turn** (optional, off by default): `flow-diag setup --turn-note`. One line with the journeys affected. No AI.
+
+### Proof
+
+- **The size of a run is said first**, per area, with advice on sharing it between agents.
+- **`spot_check`**: 10 random steps, read again by another agent, with a score.
+- **`doctor`** also reports plain words, decisions linked to code and the last spot check. `doctor --report` gives a problem report without code or names.
+- Decisions without code, and journeys without an answer to a refusal, are listed.
+
+- **Links that point at a blank line, a comment or a closing bracket** are reported by `check`, `doctor`, `check_refs` and in the viewer, and when a code path is saved. They are never moved by themselves. `check --ci --strict` fails on them.
+- **Home shows each user's most important journeys first.** A journey of another user in the same area no longer pushes them back.
+- **A warning when one user has more than eight "most important" journeys.** `/flow-diag:simplify` now decides this once, for the whole project.
+- **A warning when step titles have slipped by one step.**
+
+### Teams
+
+- **`flow-diag split`** stores one file per journey and code path, so branches that change different things merge without conflicts. `flow-diag join` goes back. Everyone needs this version or newer.
+- **`flow-diag publish`** makes one web page with the Simple view only. It is checked for keys, internal addresses and personal data first, and nothing is uploaded.
+- `flow-diag export --format json` prints the whole map as one file.
+
 ## 1.0.0-rc.3
 
 Anyone can read the map now, not only developers. Saving is safe, and links no longer raise false alarms. Existing maps keep working.
