@@ -59,6 +59,8 @@ describe("inventory table", () => {
     assert.equal(by["POST /api/orders"]!.status, "covered");
     assert.equal(by["GET /health"]!.status, "ignored");
     assert.equal(by["GET /health"]!.note, "health check");
+    assert.equal(by["GET /health"]!.upkeep, true);
+    assert.equal(by["GET /api/products"]!.upkeep, false);
     assert.equal(by["GET /api/products"]!.status, "uncovered");
     const stale = inventoryRows(map, new Map([["server/routes.ts:10", "file not found"]]));
     const s = stale.find((r) => r.name === "POST /api/orders")!;

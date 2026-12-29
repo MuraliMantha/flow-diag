@@ -9,7 +9,7 @@ import { sampleMap } from "./fixtures.js";
 let root: string;
 
 const lines = (n: number, at: Record<number, string> = {}) =>
-  Array.from({ length: n }, (_, i) => at[i + 1] ?? `// line ${i + 1}`).join("\n");
+  Array.from({ length: n }, (_, i) => at[i + 1] ?? `line(${i + 1});`).join("\n");
 
 before(async () => {
   root = await mkdtemp(path.join(os.tmpdir(), "flow-diag-refs-"));

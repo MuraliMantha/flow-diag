@@ -110,11 +110,20 @@ function traceSvg(map: FlowMap, trace: Trace): string {
     p.push(`<rect x="${lay.boundary.x0}" y="4" width="${lay.boundary.x1 - lay.boundary.x0}" height="${lay.height - 10}" rx="12" fill="${c.tone("system")}" fill-opacity="0.05" stroke="${c.tone("system")}" stroke-opacity="0.5" stroke-dasharray="6 5"/>`);
     p.push(`<text x="${lay.boundary.x0 + 12}" y="${lay.height - 14}" font-size="11" font-weight="700" fill="${c.text3}">${esc(map.project.name.toUpperCase())}</text>`);
   }
-  for (const pt of lay.participants) p.push(`<line x1="${pt.x}" y1="58" x2="${pt.x}" y2="${lay.height - 30}" stroke="${c.border}" stroke-dasharray="4 5"/>`);
+  for (const pt of lay.participants) p.push(`<line x1="${pt.x}" y1="${lay.headerHeight - 6}" x2="${pt.x}" y2="${lay.height - 30}" stroke="${c.border}" stroke-dasharray="4 5"/>`);
   for (const f of lay.frames) {
     p.push(`<rect x="${f.x0}" y="${f.y0}" width="${f.x1 - f.x0}" height="${f.y1 - f.y0}" rx="6" fill="none" stroke="${c.fam("async")}" stroke-opacity="0.7"/>`);
     p.push(`<text x="${f.x0 + 8}" y="${f.y0 + 14}" font-size="11" font-weight="650" fill="${c.fam("async")}">${f.lines.map((l, i) => `<tspan x="${f.x0 + 8}" dy="${i ? 15 : 0}">${esc(l)}</tspan>`).join("")}</text>`);
   }
+  const stepText = (r: Extract<(typeof lay.rows)[number], { type: "step" }>) => {
+    const anchor = r.self ? "start" : "middle";
+    const under = r.code.length * 14 + (r.code.length ? 2 : 0);
+    r.lines.forEach((l, i) =>
+      p.push(`<text x="${r.tx}" y="${r.ty - under - (r.lines.length - 1 - i) * 15}" font-size="12" ${r.code.length ? "" : MONO} text-anchor="${anchor}" fill="${c.text}">${esc(`${i ? "" : `${r.n}. `}${l}${r.likely && i === r.lines.length - 1 ? " (likely)" : ""}`)}</text>`),
+    );
+    r.code.forEach((l, i) => p.push(`<text x="${r.tx}" y="${r.ty - (r.code.length - 1 - i) * 14}" font-size="11" ${MONO} text-anchor="${anchor}" fill="${c.text3}">${esc(l)}</text>`));
+  };
+  const headH = lay.headerHeight - 16;
   for (const r of lay.rows) {
     if (r.type === "break") {
       p.push(`<line x1="16" y1="${r.y}" x2="${lay.width - 16}" y2="${r.y}" stroke="${c.border}" stroke-dasharray="2 6"/>`);
@@ -134,24 +143,21 @@ function traceSvg(map: FlowMap, trace: Trace): string {
     if (r.self) {
       const y0 = r.y - 30;
       p.push(`<path d="M ${r.x1} ${y0} H ${r.x1 + 40} V ${r.y} H ${r.x1 + 3}" fill="none" stroke="${col}" stroke-width="1.75"${dash} marker-end="url(#s-${f})"/>`);
-      r.lines.forEach((line, i) => p.push(`<text x="${r.x1 + 48}" y="${y0 + 14 + i * 15}" font-size="12" ${MONO} fill="${c.text}">${esc(i ? line : `${r.n}. ${line}`)}</text>`));
+      stepText(r);
     } else {
-      const left = Math.min(r.x1, r.x2);
-      const span = Math.abs(r.x2 - r.x1);
       p.push(`<line x1="${r.x1}" y1="${r.y}" x2="${r.x2}" y2="${r.y}" stroke="${col}" stroke-width="1.75"${dash} marker-end="url(#s-${f})"/>`);
-      r.lines.forEach((line, i) =>
-        p.push(`<text x="${left + span / 2}" y="${r.y - 8 - (r.lines.length - 1 - i) * 15}" font-size="12" ${MONO} text-anchor="middle" fill="${c.text}">${esc(`${i ? "" : `${r.n}. `}${line}${r.likely && i === r.lines.length - 1 ? " (likely)" : ""}`)}</text>`),
-      );
+      stepText(r);
     }
   }
   const w = lay.colWidth - 24;
   for (const pt of lay.participants) {
     const t = c.tone(tone({ type: pt.type === "unknown" ? "module" : pt.type, kind: pt.kind, external: pt.external }));
     const actor = pt.type === "actor";
-    p.push(`<rect x="${pt.x - w / 2}" y="6" width="${w}" height="48" rx="${actor ? 24 : 8}" fill="${c.surface}" stroke="${actor ? t : c.border}"${pt.external ? ' stroke-dasharray="5 3"' : ""}/>`);
-    if (!actor) p.push(`<rect x="${pt.x - w / 2}" y="6" width="4" height="48" rx="2" fill="${t}"/>`);
-    p.push(`<text x="${pt.x}" y="${pt.sub ? 26 : 35}" font-size="13" font-weight="650" text-anchor="middle" fill="${c.text}">${esc(fit(pt.name, w - 16, 7.4))}</text>`);
-    if (pt.sub) p.push(`<text x="${pt.x}" y="43" font-size="11" ${MONO} text-anchor="middle" fill="${c.text3}">${esc(fit(pt.sub, w - 16, 6.6))}</text>`);
+    p.push(`<rect x="${pt.x - w / 2}" y="6" width="${w}" height="${headH}" rx="${actor ? 24 : 8}" fill="${c.surface}" stroke="${actor ? t : c.border}"${pt.external ? ' stroke-dasharray="5 3"' : ""}/>`);
+    if (!actor) p.push(`<rect x="${pt.x - w / 2}" y="6" width="4" height="${headH}" rx="2" fill="${t}"/>`);
+    const first = 6 + (headH - pt.lines.length * 17 - pt.subLines.length * 14) / 2 + 13;
+    pt.lines.forEach((l, i) => p.push(`<text x="${pt.x}" y="${first + i * 17}" font-size="13" font-weight="650" text-anchor="middle" fill="${c.text}">${esc(l)}</text>`));
+    pt.subLines.forEach((l, i) => p.push(`<text x="${pt.x}" y="${first + pt.lines.length * 17 + i * 14 - 1}" font-size="11" ${MONO} text-anchor="middle" fill="${c.text3}">${esc(l)}</text>`));
   }
   p.push("</g>");
   return frame(lay.width, lay.height + top, c.bg, p.join("\n"), defs);

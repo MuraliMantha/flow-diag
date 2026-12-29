@@ -54,7 +54,7 @@ describe("MCP server v2", () => {
 
   it("lists the v2 tools and the prompt", async () => {
     const { tools } = await client.listTools();
-    assert.deepEqual(tools.map((t) => t.name).sort(), ["check_refs", "delete", "explain", "export", "get_map", "get_plain_todo", "get_status", "ignore_entries", "impact", "mark_checked", "open_map", "refresh_links", "save_architecture", "save_inventory", "save_plain", "save_process", "save_trace"]);
+    assert.deepEqual(tools.map((t) => t.name).sort(), ["check_refs", "delete", "explain", "export", "get_map", "get_plain_todo", "get_status", "ignore_entries", "impact", "mark_checked", "open_map", "refresh_links", "save_architecture", "save_inventory", "save_plain", "save_process", "save_trace", "setup", "spot_check"]);
     const { prompts } = await client.listPrompts();
     assert.ok(prompts.some((p) => p.name === "map_project"));
   });

@@ -5,6 +5,8 @@ import { promisify } from "node:util";
 import type { ArchLevel } from "./shared/arch.js";
 import { architectureMarkdown, architectureMermaid, processMermaid, traceMermaid } from "./shared/mermaid.js";
 import type { FlowMap } from "./shared/schema.js";
+import { filesAt, git } from "./git.js";
+import { DIRS, fromFiles, isSplitIndex } from "./split.js";
 import { MAP_DIR, MAP_FILE, parseMap } from "./store.js";
 
 export const EXPORT_DIR = "export";
@@ -43,11 +45,25 @@ const run = promisify(execFile);
 export async function readGitMap(root: string, ref = "HEAD"): Promise<FlowMap> {
   if (!/^[A-Za-z0-9_./~^@{}-]+$/.test(ref) || ref.startsWith("-")) throw new Error(`Not a git revision: '${ref}'`);
   let out: string;
+  const dir = `${MAP_DIR}/`;
   try {
     ({ stdout: out } = await run("git", ["show", `${ref}:./${MAP_DIR}/${MAP_FILE}`], { cwd: root, maxBuffer: 64 * 1024 * 1024, windowsHide: true }));
   } catch (err) {
     const msg = String((err as { stderr?: string }).stderr ?? (err as Error).message).trim().split("\n")[0];
     throw new Error(`No map at ${ref}: ${msg}`);
+  }
+  let index: unknown;
+  try {
+    index = JSON.parse(out);
+  } catch {
+    index = null;
+  }
+  if (isSplitIndex(index)) {
+    const names = (await git(root, ["ls-tree", "-r", "-z", "--name-only", ref, "--", ...Object.values(DIRS).map((d) => `${dir}${d}`)])).split("\0").filter((n) => n.endsWith(".json"));
+    const files = await filesAt(root, ref, names);
+    const joined = fromFiles(new Map([["map.json", out], ...[...files].map(([n, t]) => [n.slice(dir.length), t] as const)]));
+    if (!joined.ok) throw new Error(`The map at ${ref} is not valid:\n${joined.errors.slice(0, 10).map((e) => `  - ${e}`).join("\n")}`);
+    return joined.map;
   }
   return parseMapText(out, `${ref}:${MAP_DIR}/${MAP_FILE}`);
 }

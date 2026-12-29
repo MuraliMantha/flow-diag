@@ -12,7 +12,7 @@ inputs:
     default: ""
   version:
     description: flow-diag version from npm. Fixed, so a new release never changes your checks by surprise.
-    default: "1.0.0-rc.3"
+    default: "1.0.0-rc.4"
   comment:
     description: "'true' to comment on the pull request (needs pull-requests: write). The result is always in the job summary."
     default: "true"

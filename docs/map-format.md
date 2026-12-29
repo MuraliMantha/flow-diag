@@ -216,3 +216,19 @@ Optional text for the Simple view. A map without it stays valid; the viewer then
 A map with code names, addresses or file paths in these fields is rejected. `save_plain` also warns about jargon and long sentences.
 
 `checked` is written by flow-diag itself: what the code looked like when each code path was last checked. Do not edit it.
+
+## One file per journey and code path
+
+After `flow-diag split` the same map is stored as many files. In memory, in exports and in the tools nothing changes.
+
+```text
+.flow-diag/
+  map.json                    schemaVersion 3: project, actors, containers, domains, modules, edges
+  journeys/<id>.json          one process
+  code-paths/<id>.json        one trace, with the fingerprint from when it was last checked
+  entry-points/<area>.json    the inventory of one area
+  checked/<name>.json         the commit the map was last checked against
+  local/                      this computer only, never in git
+```
+
+The order is fixed, and there is no save date, so the same map always gives the same files. After a merge there can be two files in `checked/`: the older one counts, and the next save tidies up. Versions before `1.0.0-rc.4` refuse a `schemaVersion` of 3 instead of reading half a map.

@@ -50,7 +50,7 @@ export function bigMap(): FlowMap {
     const mine = modules.filter((m) => m.domain === d.id);
     const what = `${pick(verbs)} ${pick(things)}`;
     const covers = Array.from({ length: 4 }, (_, k) => ({ kind: (["endpoint", "page", "task", "endpoint"] as const)[k]!, name: `${["POST /api/v1", "/app", "task", "GET /api/v1"][k]}/${d.id}/${slug(what)}/${i}-${k}` }));
-    inventory.push(...covers.map((c, k) => ({ ...c, area: d.id, module: mine[0]!.id, code: `apps/${d.id}/core/views.py:${i * 4 + k + 1}` })));
+    inventory.push(...covers.map((c, k) => ({ ...c, area: d.id, module: mine[0]!.id, code: `apps/${d.id}/core/views.py:${i * 4 + k + 1}`, ...(i % 2 || k ? {} : { plain: `People ${what} here.` }) })));
     const front = pick(["shop-website", "admin-portal"]);
     const s = (from: string, to: string, kind: "http" | "call" | "db" | "queue" | "email", label: string, extra: object = {}) => ({
       from, to, kind, async: kind === "queue" || kind === "email", label, action: `The ${what} request is handled.`, code: [`apps/${d.id}/core/views.py:${i + 1}`], confidence: "verified" as const, ...extra,
@@ -61,6 +61,7 @@ export function bigMap(): FlowMap {
       area: d.id,
       entry: covers[0]!,
       covers,
+      // Half of the code paths also say each step in plain words.
       steps: [
         s(pick(actors.slice(0, 5)).id, front, "http", `Opens the page to ${what}`),
         s(front, mine[0]!.id, "http", covers[0]!.name),
@@ -71,7 +72,7 @@ export function bigMap(): FlowMap {
         s("cache-and-job-queue", "email-worker", "queue", "confirmation email job"),
         s("email-worker", pick(["email-provider", "text-message-provider", "payment-provider", "help-desk"]), "email", "tells the person what happened"),
         ...(i % 5 ? [] : [s(mine[1]!.id, modules[(i * 7) % modules.length]!.id, "call", "lets the other area know")]),
-      ],
+      ].map((x, k) => (i % 2 ? x : { ...x, plain: k % 3 ? `The app takes care of the ${what} and goes on.` : `The server checks that this person may ${what}, then saves it and tells everyone who has to know about it.` })),
     });
   }
 

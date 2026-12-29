@@ -143,7 +143,7 @@ Business words only: no class, function or file names in labels. One process spa
     "nodes": [
       { "id": "choose", "type": "start", "label": "Learner chooses a plan", "actor": "learner", "next": ["pay"], "implementedBy": [{ "trace": "checkout", "steps": [1, 2] }] },
       { "id": "pay", "type": "step", "label": "Learner pays on the Stripe page", "actor": "learner", "next": ["paid"], "implementedBy": [{ "trace": "checkout", "steps": [3, 4] }] },
-      { "id": "paid", "type": "decision", "label": "Payment succeeds?", "actor": "system", "next": [{ "when": "Yes", "to": "activate" }, { "when": "No", "to": "not-paid" }] },
+      { "id": "paid", "type": "decision", "label": "Payment succeeds?", "actor": "system", "next": [{ "when": "Yes", "to": "activate" }, { "when": "No", "to": "not-paid" }], "implementedBy": [{ "trace": "stripe-webhook", "steps": [1] }] },
       { "id": "activate", "type": "step", "label": "Subscription becomes active", "actor": "system", "next": ["welcome"], "implementedBy": [{ "trace": "stripe-webhook", "steps": [1, 2, 3] }] },
       { "id": "welcome", "type": "step", "label": "Learner receives a welcome e-mail", "actor": "system", "next": ["done"], "implementedBy": [{ "trace": "stripe-webhook", "steps": [4, 5, 6] }] },
       { "id": "done", "type": "end", "label": "Learner can open paid courses", "actor": "learner" },

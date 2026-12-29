@@ -5,7 +5,7 @@ import { inventoryRows, type EntryStatus } from "../../src/shared/inventory";
 import type { SearchTarget } from "../../src/shared/search";
 import type { FlowMap as MapV2 } from "../../src/shared/schema";
 import { businessStepsFor } from "../../src/shared/sequence";
-import { failurePaths, playPath, processesUsingTrace } from "../../src/shared/swimlane";
+import { failurePaths, sidePaths, playPath, processesUsingTrace } from "../../src/shared/swimlane";
 import { api, type CodeChanges, useEventStream, type FocusEvent, type MapResponse, type ProjectSummary, type RefReport } from "./api";
 import { ArchInspector } from "./arch/ArchInspector";
 import { ArchitectureView, Crumbs } from "./arch/ArchitectureView";
@@ -384,7 +384,7 @@ export function App() {
   }, [projectId, modifiedAt, refsRun]);
   const changesNow = changes && changes.projectId === projectId ? changes.report : null;
   const refsNow = refs && refs.projectId === projectId ? refs : null;
-  const staleCount = refsNow?.report && !refsNow.report.noSource ? refsNow.report.stale.length : 0;
+  const staleCount = refsNow?.report && !refsNow.report.noSource ? refsNow.report.stale.length + refsNow.report.empty.length : 0;
   const rows = useMemo(() => {
     if (!v2) return [];
     const stale = new Map((refsNow?.report?.noSource ? [] : refsNow?.report?.stale ?? []).filter((x) => x.where.startsWith("inventory ")).map((x) => [x.ref, x.problem]));
@@ -410,6 +410,15 @@ export function App() {
   );
   const openBox = useCallback((id: string) => goSearch({ view: "architecture", id }), [goSearch]);
 
+  const archPeek = useMemo(() => {
+    if (!v2 || !archGraph || arch.edge || !archSel) return null;
+    const node = archGraph.nodes.find((n) => n.id === archSel);
+    if (!node) return null;
+    const id = archSel.replace(/^\w+:/, "").replace(/@.*$/, "");
+    const x = [...v2.containers, ...v2.domains, ...v2.modules, ...v2.actors].find((y) => y.id === id);
+    return { title: node.name, ...(x?.summary ? { text: x.summary } : {}) };
+  }, [v2, archGraph, arch.edge, archSel]);
+
   // --- traces -----------------------------------------------------------------
   const trace = useMemo(() => (v2 && tr.id ? v2.traces.find((t) => t.id === tr.id) ?? null : null), [v2, tr.id]);
   const stepTo = useCallback(
@@ -429,6 +438,11 @@ export function App() {
 
   // --- processes ----------------------------------------------------------------
   const proc = useMemo(() => (v2 && pr.id ? v2.processes.find((p) => p.id === pr.id) ?? null : null), [v2, pr.id]);
+  const procPeek = useMemo(() => {
+    const n = proc && pr.node && !playing ? proc.nodes.find((x) => x.id === pr.node) : undefined;
+    const text = n ? [n.detail, n.why, n.sla ? `Time limit: ${n.sla}` : ""].filter(Boolean).join(" ") : "";
+    return n ? { title: n.label, ...(text ? { text } : {}) } : null;
+  }, [proc, pr.node, playing]);
   const path = useMemo(() => (proc ? playPath(proc, pr.picks) : []), [proc, pr.picks]);
   const pick = useCallback((decision: string, to: string) => {
     setPlaying(false);
@@ -716,7 +730,7 @@ export function App() {
           </div>
           <div className={`simple-stage is-${pane}`}>
             {pane !== "picture" ? <SimpleJourney map={plain} process={p} selected={pr.node} onSelect={select} onTechnical={() => chooseMode("technical")} /> : null}
-            {pane !== "list" ? <ProcessView map={plain} process={p} selected={pr.node} path={path} showFailures={false} plain onSelect={(node) => { select(node); if (node && pane === "picture") setPane("both"); }} fitKey={`${projectId}:${p.id}:simple`} /> : null}
+            {pane !== "list" ? <ProcessView map={plain} process={p} selected={pr.node} path={path} showAll={false} plain onSelect={(node) => { select(node); if (node && pane === "picture") setPane("both"); }} fitKey={`${projectId}:${p.id}:simple`} /> : null}
           </div>
         </main>
       </Workspace>
@@ -752,6 +766,7 @@ export function App() {
         leftName="Parts"
         left={<ArchNav ref={searchRef} map={v2} level={archGraph.level} focus={archGraph.focus} selected={archSel} onNavigate={navigateArch} />}
         selection={arch.edge ?? archSel}
+        peek={archPeek}
         right={
           <ArchInspector
             map={v2}
@@ -855,6 +870,7 @@ export function App() {
           />
         }
         selection={trace && tr.step ? `${trace.id}:${tr.step}` : null}
+        peek={!playing && trace && tr.step ? { title: trace.steps[tr.step - 1]!.plain ?? trace.steps[tr.step - 1]!.label, text: trace.steps[tr.step - 1]!.action } : null}
         right={
           trace ? (
             <TraceInspector
@@ -900,6 +916,7 @@ export function App() {
         focus={only}
         leftName="Journeys"
         selection={proc && pr.node ? `${proc.id}:${pr.node}` : null}
+        peek={procPeek}
         openRight={openRight}
         right={
           proc ? (
@@ -973,9 +990,9 @@ export function App() {
                 ) : null}
                 <div className="stage-actions">
                   <Player position={position} length={length} playing={playing} onPrev={prev} onNext={next} onToggle={togglePlay} label="Step controls" />
-                  {failurePaths(proc).size ? (
-                    <button type="button" className={`btn${showFailures ? " is-on" : ""}`} aria-pressed={showFailures} onClick={toggleFailures} title="Show every way this can fail, or fold them away">
-                      Failures
+                  {failurePaths(proc).size || sidePaths(proc).size ? (
+                    <button type="button" className={`btn${showFailures ? " is-on" : ""}`} aria-pressed={showFailures} onClick={toggleFailures} title="Show every way through, failures included, or only the main one">
+                      Every way
                     </button>
                   ) : null}
                   <ExportMenu map={v2} target={{ view: "process", process: proc }} />
@@ -983,7 +1000,7 @@ export function App() {
                 </div>
               </div>
               <Progress position={position} length={length} />
-              <ProcessView map={v2} process={proc} selected={pr.node} path={path} showFailures={showFailures} onSelect={(node) => { setPlaying(false); setPr((p) => ({ ...p, node })); }} fitKey={`${projectId}:${proc.id}`} />
+              <ProcessView map={v2} process={proc} selected={pr.node} path={path} showAll={showFailures} onSelect={(node) => { setPlaying(false); setPr((p) => ({ ...p, node })); }} fitKey={`${projectId}:${proc.id}`} />
             </>
           ) : (
             <EmptyState title="No journeys yet">
@@ -1100,7 +1117,7 @@ export function App() {
             {!simple && staleCount > 0 ? (
               <p>
                 <button type="button" className="link-btn stale-badge" onClick={() => openInventory({ query: "", status: "", showStale: true })}>
-                  {staleCount} link{staleCount === 1 ? "" : "s"} to the code to repair
+                  {staleCount} link{staleCount === 1 ? "" : "s"} to the code to look at
                 </button>
               </p>
             ) : null}

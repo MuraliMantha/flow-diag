@@ -16,7 +16,7 @@ import {
 } from "./ops.js";
 import { mermaidFor, writeMarkdownExport } from "./export.js";
 import { changesFor, changesSinceMap, markChecked, settle, stampSave } from "./changes.js";
-import { checkRefs, planRepair } from "./refs.js";
+import { checkRefs, emptyLinks, planRepair } from "./refs.js";
 import { health } from "./shared/health.js";
 import { plainCoverage, plainTodo } from "./shared/plain.js";
 import { mapChecklist } from "./shared/checklist.js";
@@ -35,6 +35,10 @@ import {
   traceSchema,
   type FlowMap,
 } from "./shared/schema.js";
+import { AGENT_TEXT, planAgentText, writePlan } from "./setup.js";
+import { finishSpot, readSpot, startSpot } from "./spot.js";
+import { setTurnNote, turnState } from "./turn.js";
+import { BIG, SPLIT_ADVICE, workBy, workText } from "./shared/work.js";
 import { PHASES, status } from "./status.js";
 import { MapChangedError, readMap, registerProject, resolveProjectRoot, withMap, writeMap } from "./store.js";
 import { PRODUCT, VERSION } from "./version.js";
@@ -123,7 +127,7 @@ export async function runMcpServer(): Promise<void> {
   async function write(
     projectDir: string | undefined,
     edit: (map: FlowMap) => Change,
-    opts: { allowNew?: boolean; mark?: string[]; project?: { name: string; description?: string; repoUrl?: string } } = {},
+    opts: { allowNew?: boolean; mark?: string[]; warn?: (root: string, map: FlowMap) => Promise<string[]>; project?: { name: string; description?: string; repoUrl?: string; ignore?: string[] } } = {},
   ): Promise<ToolResult> {
     return saving(projectDir, async (root) => {
     const current = await readMap(root);
@@ -147,7 +151,8 @@ export async function runMcpServer(): Promise<void> {
     if (!result.changed) lines.push("No changes: the map already matches.");
     if (change.added.length) lines.push(`Added (${change.added.length}): ${change.added.slice(0, 30).join(", ")}${change.added.length > 30 ? ", ..." : ""}`);
     if (change.updated.length) lines.push(`Updated (${change.updated.length}): ${change.updated.slice(0, 30).join(", ")}${change.updated.length > 30 ? ", ..." : ""}`);
-    if (change.warnings.length) lines.push(`Warnings:\n${list(change.warnings)}`);
+    const warnings = [...change.warnings, ...((await opts.warn?.(root, result.map).catch(() => [])) ?? [])];
+    if (warnings.length) lines.push(`Warnings:\n${list(warnings)}`);
     lines.push(describeMap(result.map));
     lines.push(`Next: ${s.next}`);
     return text(lines.join("\n"));
@@ -175,7 +180,7 @@ export async function runMcpServer(): Promise<void> {
         project_dir: projectDirArg,
         offset: z.number().int().min(0).optional().describe("Skip this many uncovered entries (paging)."),
         limit: z.number().int().min(1).max(500).optional().describe("Most uncovered entries to list. Default 100."),
-        area: z.string().optional().describe("Only list uncovered entries in this area."),
+        area: z.string().optional().describe("Only list uncovered entries, and code paths to re-read, in this area."),
       },
       annotations: { readOnlyHint: true, openWorldHint: false },
     },
@@ -199,6 +204,13 @@ export async function runMcpServer(): Promise<void> {
           out.push("\nCoverage by area:");
           for (const a of s.coverage.areas) out.push(`- ${a.area}: ${a.covered}/${a.total}${a.covered === a.total ? " (done)" : ""}`);
         }
+        const changes = await changesSinceMap(root, map).catch(() => null);
+        const inArea = (a: string | undefined) => !area || (a ?? "").toLowerCase() === area.toLowerCase();
+        const review = changes?.tracked ? changes.impact.traces.filter((t) => t.reach === "lines") : [];
+        const size: string[] = [];
+        if (s.coverage.uncovered.length) size.push(workText(workBy(map, s.coverage.uncovered.map((e) => e.area ?? "Other")), "entry point to trace", "entry points to trace"));
+        if (review.length) size.push(workText(workBy(map, review.map((t) => t.area)), "code path to re-read", "code paths to re-read"));
+        if (size.length) out.push(`\nSize of the work left:\n${list(size)}${s.coverage.uncovered.length + review.length >= BIG ? `\n${SPLIT_ADVICE}` : ""}`);
         const uncovered = s.coverage.uncovered.filter((e) => !area || (e.area ?? "").toLowerCase() === area.toLowerCase());
         if (uncovered.length > 0) {
           const from = offset ?? 0;
@@ -211,17 +223,19 @@ export async function runMcpServer(): Promise<void> {
         if (refs.noSource) out.push(`
 None of the ${refs.checked} code references exist under this project directory; check project_dir.`);
         else if (refs.stale.length) out.push(`\nStale code references (${refs.stale.length} of ${refs.checked}); run check_refs for the full list.`);
+        if (!refs.noSource && refs.empty.length) out.push(`\n${refs.empty.length} code references point at an empty line, a comment or a bracket; run check_refs for the list and cite the right line.`);
         const plain = plainCoverage(map);
         if (map.processes.length) out.push(`\nPlain words for readers who do not code: ${plain.percent}% written (journey boxes ${plain.boxes.done}/${plain.boxes.total}, code steps ${plain.steps.done}/${plain.steps.total}, parts ${plain.parts.done}/${plain.parts.total}).${plain.percent < 100 ? " Write the rest with get_plain_todo and save_plain." : ""}`);
-        const changes = await changesSinceMap(root, map).catch(() => null);
         if (changes) {
           const h = health(changes, refs);
           out.push(`\nMap status: ${h.text}. ${h.detail}`);
         }
-        if (changes?.tracked) {
-          const review = changes.impact.traces.filter((t) => t.reach === "lines");
-          if (review.length) out.push(`\nCode changed since the map was checked. ${impactHeadline(changes.impact)}\nTraces to re-read (${review.length}); then save_trace, or mark_checked if they are still right:\n${list(review.map((t) => `${t.id}: steps ${t.steps.filter((x) => x.reach === "lines").map((x) => x.n).join(", ")}`), 60)}`);
+        if (review.length) {
+          const mine = review.filter((t) => inArea(t.area));
+          out.push(`\nCode changed since the map was checked. ${impactHeadline(changes!.impact)}\nTraces to re-read (${mine.length}${area ? ` in ${area}` : ""}); then save_trace, or mark_checked if they are still right:\n${list(mine.map((t) => `[${t.area}] ${t.id}: steps ${t.steps.filter((x) => x.reach === "lines").map((x) => x.n).join(", ")}`), 60)}`);
         }
+        const spot = (await readSpot(root)).last;
+        if (spot) out.push(`\nLast spot check: ${spot.right} of ${spot.of} steps correct (${spot.at.slice(0, 10)}).`);
         if (s.warnings.length) out.push(`\nWarnings:\n${list(s.warnings, 20)}`);
         return text(out.join("\n"));
       }),
@@ -271,7 +285,7 @@ None of the ${refs.checked} code references exist under this project directory; 
       inputSchema: {
         project_dir: projectDirArg,
         project: z
-          .object({ name: z.string().trim().min(1).max(80), description: z.string().trim().max(400).optional(), repoUrl: z.string().url().max(300).optional() })
+          .object({ name: z.string().trim().min(1).max(80), description: z.string().trim().max(400).optional(), repoUrl: z.string().url().max(300).optional(), ignore: z.array(z.string().trim().min(1).max(200)).max(100).optional().describe("Patterns of files that never matter for 'impact', e.g. 'scripts/**'. Only when the user asks.") })
           .optional()
           .describe("Project name and one-line description (set on the first call)."),
         actors: z.array(actorSchema).max(50).optional(),
@@ -320,7 +334,7 @@ None of the ${refs.checked} code references exist under this project directory; 
       },
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     },
-    ({ project_dir, trace }) => guarded(() => write(project_dir, (map) => saveTrace(map, trace), { mark: [trace.id] })),
+    ({ project_dir, trace }) => guarded(() => write(project_dir, (map) => saveTrace(map, trace), { mark: [trace.id], warn: async (root, map) => (await emptyLinks(root, map, trace.id)).map((e) => `${e.where}: ${e.ref} ${e.problem}; cite the line with the code${e.suggestion ? ` (is it ${e.suggestion}?)` : ""}`) })),
   );
 
   server.registerTool(
@@ -415,7 +429,7 @@ None of the ${refs.checked} code references exist under this project directory; 
     {
       title: "Check code references",
       description:
-        "Verify that every code path and line in the map still exists, and that the code names in each trace step are still near the cited line. Returns the stale references with a suggested new line where one is found.",
+        "Verify that every code path and line in the map still exists, and that the code names in each trace step are still near the cited line. Returns the stale references with a suggested new line where one is found, and references that point at a blank line, a comment or a closing bracket.",
       inputSchema: {
         project_dir: projectDirArg,
         limit: z.number().int().min(1).max(500).optional().describe("Most stale references to list. Default 100."),
@@ -428,12 +442,13 @@ None of the ${refs.checked} code references exist under this project directory; 
         const current = await readMap(root);
         if (current.status !== "ok") return text(current.status === "missing" ? "There is no map yet." : `The map is invalid:\n${list(current.errors)}`, true);
         const report = await checkRefs(root, current.map);
-        if (report.stale.length === 0) return text(`All ${report.checked} code references are current.`);
+        if (!report.stale.length && !report.empty.length) return text(`All ${report.checked} code references are current.`);
         if (report.noSource) return text(`None of the ${report.checked} code references exist under ${root}. Is project_dir the root of the project's code? (Paths in the map are relative to it.)`, true);
-        const shown = report.stale
-          .slice(0, limit ?? 100)
-          .map((s) => `${s.where}: ${s.ref}: ${s.problem}${s.suggestion ? ` (try ${s.suggestion})` : ""}`);
-        return text(`${report.stale.length} of ${report.checked} code references are stale:\n${list(shown, 500)}\n\nCall refresh_links to move the ones with a certain new place. Fix the rest with save_trace / save_architecture / save_inventory.`);
+        const show = (l: typeof report.stale) => list(l.slice(0, limit ?? 100).map((s) => `${s.where}: ${s.ref}: ${s.problem}${s.suggestion ? ` (try ${s.suggestion})` : ""}`), 500);
+        const out: string[] = [];
+        if (report.stale.length) out.push(`${report.stale.length} of ${report.checked} code references are stale:\n${show(report.stale)}\n\nCall refresh_links to move the ones with a certain new place. Fix the rest with save_trace / save_architecture / save_inventory.`);
+        if (report.empty.length) out.push(`${report.empty.length} of ${report.checked} code references point at an empty line. They were never right, so nothing moves them: read the code near the line and save the right one.\n${show(report.empty)}`);
+        return text(out.join("\n\n"));
       }),
   );
 
@@ -465,7 +480,7 @@ None of the ${refs.checked} code references exist under this project directory; 
     {
       title: "Explain a topic, file or endpoint",
       description:
-        "Look up a topic ('refunds'), a file ('apps/billing/views.py') or an entry point ('POST /api/checkout') in the map. Returns what happens in plain words, the business rules, how it can fail, and where the code is. Call it before reading code you do not know. Says 'unknown' when the map has nothing.",
+        "Look up a topic ('refunds'), a file ('apps/billing/views.py') or an entry point ('POST /api/checkout') in the map. Returns the business rules first, then where the code is, then what happens and how it can fail. The answer is short (about 1,500 tokens at most). Call it before reading code you do not know. Says 'unknown' when the map has nothing.",
       inputSchema: { project_dir: projectDirArg, query: z.string().trim().min(1).max(300) },
       annotations: { readOnlyHint: true, openWorldHint: false },
     },
@@ -522,6 +537,58 @@ None of the ${refs.checked} code references exist under this project directory; 
         if (!result.ok) return text(`Not saved:\n${list(result.errors)}`, true);
         return text(done.left.length ? `${done.left.length} still to review: ${done.left.slice(0, 40).join(", ")}` : "Nothing left to review. The map is up to date with the code.");
       })),
+  );
+
+  server.registerTool(
+    "spot_check",
+    {
+      title: "Independent spot check",
+      description:
+        "Proof that the map is right. Call it without results: it picks 10 random steps and gives their code places. Read that code yourself and compare it with what each step says (action, plain sentence and line). Then call it again with one result per step; it returns the score to report. Best done by an agent that did not write the map. Answer honestly: a wrong step is something to fix, not to hide.",
+      inputSchema: {
+        project_dir: projectDirArg,
+        area: z.string().optional().describe("Only pick from this business area."),
+        results: z.array(z.object({ trace: z.string().max(80), step: z.number().int().min(1), correct: z.boolean(), note: z.string().trim().max(300).optional().describe("What is wrong.") })).max(20).optional(),
+      },
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
+    },
+    ({ project_dir, area, results }) =>
+      guarded(async () => {
+        const { root, map } = await loaded(project_dir);
+        if (!results) {
+          const picks = await startSpot(root, map, area);
+          if (!picks.length) return text("There is no step that cites code to check yet.", true);
+          return text(`Read the code of these ${picks.length} steps and compare:\n\n${picks.map((p, i) => `${i + 1}. trace ${p.trace}, step ${p.step}\n   says: ${p.label}: ${p.action}${p.plain ? `\n   in plain words: ${p.plain}` : ""}\n   code: ${p.code.join(", ")}`).join("\n")}\n\nThen call spot_check with a result for every step.`);
+        }
+        const r = await finishSpot(root, results);
+        return text(`Spot check: ${r.right} of ${r.of} correct.${r.wrong.length ? `\nFix these with save_trace, then check again:\n${list(r.wrong.map((w) => `${w.trace} step ${w.step}${w.note ? `: ${w.note}` : ""}`))}` : ""}`);
+      }),
+  );
+
+  server.registerTool(
+    "setup",
+    {
+      title: "Let the agent use the map by itself",
+      description:
+        "Offer this at the end of mapping. what 'instructions' adds a short section to CLAUDE.md or AGENTS.md that tells agents to ask the map; what 'turn-note' shows one line after a turn that changed code, naming the journeys affected (Claude Code plugin only, no AI, this computer only). Without confirm nothing is written: it returns the exact text and file. Show both to the user, and call it with confirm: true only after the user said yes.",
+      inputSchema: { project_dir: projectDirArg, what: z.enum(["instructions", "turn-note"]), confirm: z.boolean().optional() },
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+    },
+    ({ project_dir, what, confirm }) =>
+      guarded(async () => {
+        const root = await resolveProjectRoot(project_dir);
+        if (what === "turn-note") {
+          if (await turnState(root)) return text("The note after each turn is already on.");
+          if (!confirm) return text("Not turned on yet. It would show one line after a turn that changed code, such as 'This change affects 2 journeys: ...'. It runs on this computer, without AI, in under a second, and is silent when nothing is affected. Ask the user; on a yes call setup again with confirm: true.");
+          await setTurnNote(root, true);
+          return text("On. To turn it off: flow-diag setup --turn-note --off");
+        }
+        const plan = await planAgentText(root);
+        if (plan.before === plan.after) return text(`${plan.file} is already set up.`);
+        if (!confirm) return text(`Nothing is written yet. This would be ${plan.before ? "added to" : "written to the new file"} ${plan.file}:\n\n${AGENT_TEXT}\n\nShow the user this exact text and ask. On a yes call setup again with confirm: true.`);
+        await writePlan(plan);
+        return text(`Written to ${plan.file}.`);
+      }),
   );
 
   server.registerTool(

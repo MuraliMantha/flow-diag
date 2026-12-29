@@ -225,6 +225,7 @@ export const mapShape = z.object({
     repoUrl: z.string().trim().url().max(300).optional(),
     plain: text(400).optional().describe("What the app is, for someone who has never seen it: who uses it and what for. No technology."),
     glossary: z.array(z.object({ word: text(40), meaning: text(200) })).max(60).optional().describe("The project's own words, explained."),
+    ignore: z.array(text(200)).max(100).optional().describe("Files that never matter for 'what does this change affect?', as patterns: 'scripts/**', '*.sql'. Documents, styles, pictures, lock files and generated files are left out by default."),
   }),
   actors: z.array(actorSchema).max(LIMITS.actors).default([]),
   containers: z.array(containerSchema).max(LIMITS.containers).default([]),

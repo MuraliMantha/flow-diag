@@ -1750,6 +1750,37 @@ button.crumb:hover {
   fill: var(--text-1);
 }
 
+.seq-label,
+.seq-code {
+  paint-order: stroke;
+  stroke: var(--canvas);
+  stroke-width: 4px;
+  stroke-linejoin: round;
+}
+
+.seq-label.is-plain {
+  font-family: var(--font-sans);
+}
+
+.seq-code {
+  font: 400 11px var(--font-mono);
+  fill: var(--text-3);
+}
+
+.seq-head .arch-node-name {
+  overflow-wrap: break-word;
+}
+
+.seq-head .arch-node-sub {
+  white-space: normal;
+  overflow-wrap: anywhere;
+  line-height: 14px;
+}
+
+.runs-in {
+  margin-bottom: 4px;
+}
+
 .seq-step.is-likely .seq-label {
   fill: var(--text-2);
 }
@@ -1804,7 +1835,6 @@ button.crumb:hover {
   top: 0;
   left: 0;
   right: 0;
-  height: 30px;
   z-index: 3;
   overflow: hidden;
   pointer-events: none;
@@ -1816,11 +1846,13 @@ button.crumb:hover {
   position: absolute;
   top: 6px;
   transform: translateX(-50%);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
   font-size: 12px;
+  line-height: 15px;
   font-weight: 650;
   white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
 }
 
 .seq-legend[hidden] {
@@ -1856,92 +1888,6 @@ button.crumb:hover {
 .seq-key-return { stroke: var(--text-3); stroke-dasharray: 3 3; stroke-width: 1.5; }
 
 /* ---------- mini architecture map ---------- */
-.mini-arch {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-  width: 100%;
-  padding: 8px;
-  border-radius: 10px;
-  border: 1px solid var(--border);
-  background: var(--canvas);
-  cursor: pointer;
-}
-
-.mini-arch:hover {
-  border-color: var(--accent);
-}
-
-.mini-arch.is-loading {
-  height: 120px;
-}
-
-.mini-arch svg {
-  max-width: 100%;
-  height: auto;
-}
-
-.mini-box {
-  fill: var(--surface-1);
-  stroke: var(--border);
-  stroke-width: 2;
-  opacity: 0.45;
-}
-
-.mini-box.is-group {
-  fill: none;
-  stroke-dasharray: 8 6;
-  opacity: 0.6;
-}
-
-.mini-box.is-on {
-  opacity: 1;
-  stroke: var(--tone);
-  stroke-width: 4;
-}
-
-.mini-edge {
-  fill: none;
-  stroke: var(--edge);
-  stroke-width: 2;
-}
-
-.mini-edge.is-on {
-  stroke: var(--text-2);
-  stroke-width: 4;
-}
-
-.mini-edge.is-current {
-  stroke: var(--accent);
-  stroke-width: 7;
-}
-
-.mini-num rect {
-  fill: var(--surface-1);
-  stroke: var(--text-2);
-  stroke-width: 2;
-}
-
-.mini-num text {
-  font: 700 22px var(--font-sans);
-  fill: var(--text-1);
-}
-
-.mini-num.is-current rect {
-  fill: var(--accent);
-  stroke: var(--accent);
-}
-
-.mini-num.is-current text {
-  fill: var(--accent-ink);
-}
-
-.mini-arch-caption {
-  font-size: 11px;
-  color: var(--text-3);
-  text-align: left;
-}
-
 /* ---------- trace on the architecture map ---------- */
 .arch-trace-banner {
   position: absolute;
@@ -2032,6 +1978,11 @@ button.crumb:hover {
   stroke: var(--accent);
   stroke-width: 3;
 }
+
+.proc-join { fill: var(--edge-flow); }
+.proc-key { stroke: var(--edge-flow); stroke-width: 1.5; }
+.proc-key.is-main { stroke: var(--text-2); stroke-width: 2.5; }
+.proc-key.is-back { stroke-dasharray: 5 4; }
 
 .proc-arrowhead { fill: var(--edge-flow); }
 .proc-arrowhead-on { fill: var(--accent); }
@@ -2161,6 +2112,11 @@ button.crumb:hover {
   font-size: 12px;
   font-weight: 600;
   white-space: nowrap;
+}
+
+.proc-fold.is-other {
+  border-color: var(--border-strong, var(--border));
+  color: var(--text-2);
 }
 
 .proc-fold:hover {
@@ -3985,4 +3941,72 @@ button.crumb:hover {
   .health-btn {
     padding: 0 8px;
   }
+}
+
+/* A small card beside the clicked box, while the details panel is closed. */
+.peek {
+  position: absolute;
+  z-index: 5;
+  padding: 12px 14px;
+  border: 1px solid var(--border-strong);
+  border-radius: 10px;
+  background: var(--surface-1);
+  box-shadow: var(--shadow);
+}
+.peek-title {
+  margin: 0 24px 6px 0;
+  font-weight: 600;
+  overflow-wrap: break-word;
+}
+.peek-text {
+  margin: 0 0 8px;
+  color: var(--text-2);
+  max-height: 9em;
+  overflow: auto;
+}
+.peek-close {
+  position: absolute;
+  top: 6px;
+  right: 6px;
+}
+
+.inv-group th {
+  position: static;
+  padding: 0;
+}
+.inv-group button {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 9px 10px;
+  border: 0;
+  background: none;
+  color: var(--text-1);
+  font: 600 13px var(--font-sans);
+  text-align: left;
+}
+.inv-group .count {
+  margin-left: 0;
+}
+.inv-plain {
+  display: block;
+  margin-bottom: 2px;
+}
+.inv-name code {
+  color: var(--text-2);
+}
+
+.before-text {
+  margin: 8px 0 0;
+  padding: 10px;
+  max-height: 260px;
+  overflow: auto;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface-2);
+  color: var(--text-2);
+  font: 12px/1.5 var(--font-mono);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
 }

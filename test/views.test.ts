@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs";
 import { describe, it } from "node:test";
 import type { FlowMap } from "../src/shared/schema.js";
 import { businessStepsFor, sequenceLayout } from "../src/shared/sequence.js";
-import { failurePaths, happyPath, playPath, processesUsingTrace, swimlaneLayout, type SwimlaneLayout } from "../src/shared/swimlane.js";
+import { failurePaths, foldText, happyPath, sidePaths, unfoldFor, playPath, processesUsingTrace, swimlaneLayout, type SwimlaneLayout } from "../src/shared/swimlane.js";
 import { bigMap } from "./big-map.js";
 import { clone, sampleMap } from "./fixtures.js";
 
@@ -95,6 +95,31 @@ function throughBoxes(l: SwimlaneLayout): string[] {
   return out;
 }
 
+describe("code path text", () => {
+  it("says the plain sentence first with the code name under it, and never breaks a word of a column title", () => {
+    const m = bigMap();
+    for (const t of m.traces.slice(0, 40)) {
+      const l = sequenceLayout(m, t, 1000);
+      for (const p of l.participants) {
+        assert.equal(p.lines.join(" "), p.name);
+        assert.ok(Math.max(...p.lines.map((x) => x.length)) * 7.4 <= l.colWidth - 16 - (l.icons ? 60 : 22), `${p.name} fits ${l.colWidth}`);
+        assert.ok(p.lines.length * 17 + p.subLines.length * 14 <= l.headerHeight - 12);
+      }
+      let last = 0;
+      for (const r of l.rows) {
+        if (r.type !== "step") { last = r.y; continue; }
+        const s = t.steps[r.n - 1]!;
+        assert.equal(r.lines.join(" ").replace(/\s/g, ""), (s.plain ?? s.label).replace(/\s/g, ""));
+        assert.equal(r.code.length > 0, !!s.plain);
+        assert.ok(r.top >= last, `step ${r.n} of ${t.id} starts below the row before it`);
+        last = r.y;
+        const w = Math.max(...r.lines.map((x) => x.length)) * 7;
+        assert.ok(r.self ? r.tx + w <= l.width : r.tx - w / 2 >= 0 && r.tx + w / 2 <= l.width, "inside the picture");
+      }
+    }
+  });
+});
+
 describe("swimlane layout", () => {
   const map = sampleMap();
 
@@ -180,7 +205,61 @@ describe("swimlane layout", () => {
     assert.equal(open.folds[0]!.open, true);
   });
 
-  it("never folds a branch that recovers", () => {
+  it("folds side branches behind the step they leave from, and finds a hidden step", () => {
+    const m = clone(map);
+    const p = proc(m, "pay-for-order");
+    const ok = p.nodes.find((n) => n.id === "ok")!;
+    ok.next = [...(ok.next as Array<{ when: string; to: string }>), { when: "By bank", to: "bank" }, { when: "On account", to: "account" }];
+    p.nodes.push({ id: "bank", type: "wait", label: "Waits for the bank", next: ["bank-in"] }, { id: "bank-in", type: "decision", label: "Did it arrive?", next: [{ when: "Yes", to: "paid" }, { when: "No", to: "lost" }] }, { id: "lost", type: "failure", label: "Never arrived" }, { id: "account", type: "step", label: "Added to the account", next: ["receipt"] });
+    assert.deepEqual([...sidePaths(p)], [["ok", ["bank", "account", "bank-in"]]]);
+    const l = swimlaneLayout(m, p, { open: new Set() });
+    assert.deepEqual(l.nodes.map((n) => n.id).sort(), [...l.happyPath].sort());
+    assert.equal(l.folds.length, 1);
+    assert.equal(foldText(l.folds[0]!), "+2 other ways, 1 can fail");
+    const open = swimlaneLayout(m, p, { open: new Set(["ok"]) });
+    assert.ok(open.nodes.some((n) => n.id === "account") && !open.nodes.some((n) => n.id === "lost"));
+    assert.deepEqual(unfoldFor(p, "lost").sort(), ["bank-in", "ok"]);
+    assert.ok(swimlaneLayout(m, p, { open: new Set(unfoldFor(p, "lost")) }).nodes.some((n) => n.id === "lost"));
+    assert.deepEqual(unfoldFor(p, "paid"), []);
+  });
+
+  it("gives every branch of a decision its own exit, and marks where branches rejoin", () => {
+    const m = clone(map);
+    const p = proc(m, "pay-for-order");
+    const ok = p.nodes.find((n) => n.id === "ok")!;
+    const more = ["a", "b", "c", "d", "e"];
+    ok.next = [...(ok.next as Array<{ when: string; to: string }>), ...more.map((id) => ({ when: `Kind ${id}`, to: id }))];
+    p.nodes.push(...more.map((id) => ({ id, type: "step" as const, label: `Handled as ${id}`, next: ["receipt"] })));
+    const l = swimlaneLayout(m, p);
+    const out = l.edges.filter((e) => e.from === "ok");
+    assert.equal(out.length, 7);
+    const exits = out.map((e) => e.points[0]!.x).sort((a, b) => a - b);
+    for (let i = 1; i < exits.length; i++) assert.ok(exits[i]! - exits[i - 1]! >= 8, `exits ${exits.join(", ")}`);
+    // Lines to different steps never lie on each other.
+    for (const a of out) for (const b of out) {
+      if (a.id >= b.id) continue;
+      for (let i = 1; i < a.points.length; i++) for (let j = 1; j < b.points.length; j++) {
+        const [p1, p2, q1, q2] = [a.points[i - 1]!, a.points[i]!, b.points[j - 1]!, b.points[j]!];
+        if (p1.y !== p2.y || q1.y !== q2.y || Math.abs(p1.y - q1.y) > 2) continue;
+        assert.ok(Math.max(p1.x, p2.x) <= Math.min(q1.x, q2.x) || Math.max(q1.x, q2.x) <= Math.min(p1.x, p2.x), `${a.id} and ${b.id} share a strip`);
+      }
+    }
+    assert.ok(l.joins.some((j) => j.to === "receipt"));
+    assert.deepEqual(throughBoxes(l), []);
+  });
+
+  it("keeps branch labels clear of the buttons that unfold", () => {
+    for (const m of [map, shop, bigMap()]) for (const p of m.processes) {
+      const l = swimlaneLayout(m, p, { open: new Set() });
+      for (const f of l.folds) for (const { id, tag: t } of l.edges) {
+        if (!t) continue;
+        const clear = t.y - t.h / 2 >= f.y + 24 || t.y + t.h / 2 <= f.y || t.x - t.w / 2 >= f.x || t.x + t.w / 2 <= f.x - 190;
+        assert.ok(clear, `${p.id}: the label of ${id} is under the button of ${f.from}`);
+      }
+    }
+  });
+
+  it("never folds a branch that recovers as a failure", () => {
     const m = clone(map);
     const p = proc(m, "pay-for-order");
     p.nodes.find((n) => n.id === "unpaid")!.type = "step";

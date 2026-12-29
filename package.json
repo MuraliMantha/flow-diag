@@ -1,6 +1,6 @@
 {
   "name": "flow-diag",
-  "version": "1.0.0-rc.3",
+  "version": "1.0.0-rc.4",
   "description": "See how your app actually works: architecture, technical traces and business processes in three linked views, written by your AI coding agent and viewed in your browser.",
   "keywords": [
     "architecture",

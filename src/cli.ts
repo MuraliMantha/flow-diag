@@ -1,9 +1,10 @@
-import { promises as fs, readFileSync } from "node:fs";
+import { promises as fs } from "node:fs";
 import path from "node:path";
 import { parseArgs } from "node:util";
 import { migrationLosses } from "./shared/migrate.js";
 import { validateMap as validateMapV1 } from "./shared/schema-v1.js";
-import { mapPath, parseMap, readMap, listBackups, registerProject, resolveProjectRoot, restoreBackup, serialiseMap, withMap, writeMap } from "./store.js";
+import { isSplitIndex } from "./split.js";
+import { mapPath, parseMap, readMap, readMapFile, storeAs, listBackups, registerProject, resolveProjectRoot, restoreBackup, serialiseMap, withMap, writeMap } from "./store.js";
 import { PRODUCT, VERSION } from "./version.js";
 import { buildViewerLink, findPort, openBrowser, probe, resolvePort, sendFocus, viewerUrl } from "./viewer.js";
 
@@ -23,21 +24,31 @@ Usage
   ${PRODUCT} export --format checklist [--id <journey>]
                                    Print a test checklist: every way through a journey
 
+  ${PRODUCT} export --format json    Print the whole map as one file
+
+For teams
+  ${PRODUCT} split                 Store one file per journey and code path, so branches merge without conflicts
+  ${PRODUCT} join                  Store the map as one file again
+  ${PRODUCT} publish [--out <file>]   One web page to share: everyday words only, no code links. Nothing is uploaded
+
 Keep the map true
   ${PRODUCT} refresh [--yes]       Repair links to code that moved (shows them first)
   ${PRODUCT} undo [--list] [--to <n>]   Put back an earlier version of the map
   ${PRODUCT} check [--ci]          Is the map valid, and do its links work? --ci fails when not
   ${PRODUCT} doctor                Check the set-up and say how to fix each problem
+  ${PRODUCT} doctor --report       A problem report to copy: versions and counts only, no code and no names
 
 Ask the map
   ${PRODUCT} impact [files...]     Which journeys your uncommitted changes affect
       --base <rev> | --commit <rev> | --since-map   Compare with something else
       --format text|markdown|json, --brief
-  ${PRODUCT} explain <words>       A topic, file or endpoint, in plain words
+  ${PRODUCT} explain <words>       A topic, file or endpoint: rules first, then the code
+  ${PRODUCT} before <journey>      "Before you change this": rules, files and failure cases to paste into any agent
 
 Set up (shows what it will write, then asks)
   ${PRODUCT} setup [--file CLAUDE.md|AGENTS.md] [--yes]   Tell your agent about the map
   ${PRODUCT} setup --git-hook [--yes]                     Show affected journeys after each commit
+  ${PRODUCT} setup --turn-note [--off] [--yes]            Show them after each turn of Claude Code (plugin)
 
 The commands above take --project <dir> (default: the current project).
 
@@ -117,13 +128,7 @@ async function serve(argv: string[]): Promise<void> {
 async function validate(argv: string[]): Promise<void> {
   const { positionals } = parseArgs({ args: argv, allowPositionals: true, strict: true });
   const file = path.resolve(positionals[0] ?? mapPath(process.cwd()));
-  let json: unknown;
-  try {
-    json = JSON.parse((await fs.readFile(file, "utf8")).replace(/^﻿/, ""));
-  } catch (err) {
-    fail(`cannot read ${file}: ${(err as Error).message}`);
-  }
-  const result = parseMap(json);
+  const result = await readMapFile(file);
   if (!result.ok) {
     process.stderr.write(`${file} is invalid:\n${result.errors.map((e) => `  - ${e}`).join("\n")}\n`);
     process.exit(1);
@@ -151,6 +156,7 @@ async function migrate(argv: string[]): Promise<void> {
   const { positionals } = parseArgs({ args: argv, allowPositionals: true, strict: true });
   const file = path.resolve(positionals[0] ?? mapPath(process.cwd()));
   const json = await readJson(file);
+  if (isSplitIndex(json)) return say(`${file} is already in the current format.`);
   const result = parseMap(json);
   if (!result.ok) fail(`${file} is invalid:\n${result.errors.map((e) => `  - ${e}`).join("\n")}`);
   if (!result.migrated) {
@@ -175,8 +181,12 @@ async function migrate(argv: string[]): Promise<void> {
 async function diff(argv: string[]): Promise<void> {
   const { values, positionals } = parseArgs({ args: argv, allowPositionals: true, strict: true, options: { git: { type: "boolean" } } });
   const { diffMaps, formatDiff } = await import("./shared/diff.js");
-  const { parseMapText, readGitMap } = await import("./export.js");
-  const load = async (file: string) => parseMapText(await fs.readFile(path.resolve(file), "utf8").catch((err: Error) => fail(`cannot read ${file}: ${err.message}`)), file);
+  const { readGitMap } = await import("./export.js");
+  const load = async (file: string) => {
+    const r = await readMapFile(path.resolve(file));
+    if (!r.ok) fail(`${file} is not a valid map:\n${r.errors.slice(0, 10).map((e) => `  - ${e}`).join("\n")}`);
+    return r.map;
+  };
   let before;
   let after;
   if (values.git) {
@@ -203,18 +213,18 @@ async function exportCmd(argv: string[]): Promise<void> {
     options: { format: { type: "string", default: "markdown" }, view: { type: "string" }, id: { type: "string" }, level: { type: "string" } },
   });
   const file = path.resolve(positionals[0] ?? mapPath(process.cwd()));
-  const { mermaidFor, parseMapText, writeMarkdownExport } = await import("./export.js");
-  const map = (() => {
-    try {
-      return parseMapText(readFileSync(file, "utf8"), file);
-    } catch (err) {
-      return fail((err as Error).message);
-    }
-  })();
+  const { mermaidFor, writeMarkdownExport } = await import("./export.js");
+  const got = await readMapFile(file);
+  if (!got.ok) fail(got.errors.slice(0, 10).join("\n"));
+  const { map } = got;
   if (values.format === "markdown") {
     const out = await writeMarkdownExport(path.dirname(path.dirname(file)), map);
     process.stdout.write(`Wrote ${out.file}
 `);
+    return;
+  }
+  if (values.format === "json") {
+    process.stdout.write(serialiseMap(map));
     return;
   }
   if (values.format === "checklist") {
@@ -226,7 +236,7 @@ async function exportCmd(argv: string[]): Promise<void> {
     }
     return;
   }
-  if (values.format !== "mermaid") fail("--format must be markdown, mermaid or checklist");
+  if (values.format !== "mermaid") fail("--format must be markdown, mermaid, checklist or json");
   const view = (values.view ?? "architecture") as "architecture" | "trace" | "process";
   if (!["architecture", "trace", "process"].includes(view)) fail("--view must be architecture, trace or process");
   try {
@@ -271,7 +281,7 @@ async function confirm(question: string, yes: boolean | undefined): Promise<bool
   return ok;
 }
 
-const say = (s: string) => process.stdout.write(`${s}\n`);
+const say = (s: string): void => void process.stdout.write(`${s}\n`);
 
 async function refresh(argv: string[]): Promise<void> {
   const { values } = parseArgs({ args: argv, strict: true, options: { project: { type: "string" }, yes: { type: "boolean" } } });
@@ -322,15 +332,20 @@ async function check(argv: string[]): Promise<void> {
   const { changesSinceMap } = await import("./changes.js");
   const { impactHeadline } = await import("./shared/impact.js");
   const [refs, c] = await Promise.all([checkRefs(root, map), changesSinceMap(root, map)]);
-  say(`The map is valid. ${refs.stale.length ? `${refs.stale.length} of ${refs.checked} links to the code are out of date.` : `All ${refs.checked} links to the code work.`}`);
+  say(`The map is valid. ${refs.stale.length ? `${refs.stale.length} of ${refs.checked} links to the code are out of date.` : refs.empty.length ? "No link to the code is out of date." : `All ${refs.checked} links to the code work.`}`);
   for (const s of refs.stale.slice(0, 20)) say(`  ${s.where}: ${s.ref}: ${s.problem}${s.suggestion ? ` (try ${s.suggestion})` : ""}`);
   if (refs.stale.length > 20) say(`  ...and ${refs.stale.length - 20} more`);
+  if (refs.empty.length && !refs.noSource) {
+    say(`${refs.empty.length} links point at an empty line, a comment or a bracket. Ask your agent to cite the right line:`);
+    for (const s of refs.empty.slice(0, 20)) say(`  ${s.where}: ${s.ref}${s.suggestion ? ` (is it ${s.suggestion}?)` : ""}`);
+    if (refs.empty.length > 20) say(`  ...and ${refs.empty.length - 20} more`);
+  }
   const review = c.impact.traces.filter((t) => t.reach === "lines").length;
   const { health } = await import("./shared/health.js");
   const h = health(c, refs);
   say(`${h.text}. ${h.state === "review" ? impactHeadline(c.impact) : h.detail}`);
   if (refs.stale.length) say(`To fix: run '${PRODUCT} refresh'.`);
-  if (values.ci && (refs.stale.length || (values.strict && review))) process.exit(1);
+  if (values.ci && (refs.stale.length || (values.strict && (review || refs.empty.length)))) process.exit(1);
 }
 
 async function impact(argv: string[]): Promise<void> {
@@ -350,12 +365,8 @@ async function impact(argv: string[]): Promise<void> {
   if (!c.tracked) fail(c.why!);
   if (values.format === "json") say(JSON.stringify(c.impact, null, 2));
   else if (values.format === "markdown") process.stdout.write(impactMarkdown(c.impact));
-  else if (values.brief) {
-    const direct = c.impact.journeys.filter((j) => j.reach === "lines");
-    say(`${PRODUCT}: ${impactHeadline(c.impact)}`);
-    for (const j of direct.slice(0, 5)) say(`  - ${j.name}`);
-    if (direct.length > 5) say(`  - ...and ${direct.length - 5} more`);
-  } else say(impactText(c.impact));
+  else if (values.brief) say(`${PRODUCT}: ${impactHeadline(c.impact)}`);
+  else say(impactText(c.impact));
 }
 
 async function explainCmd(argv: string[]): Promise<void> {
@@ -366,18 +377,79 @@ async function explainCmd(argv: string[]): Promise<void> {
   say(explainText(map, explain(map, positionals.join(" "))));
 }
 
-async function doctorCmd(argv: string[]): Promise<void> {
+async function before(argv: string[]): Promise<void> {
+  const { values, positionals } = parseArgs({ args: argv, allowPositionals: true, strict: true, options: { project: { type: "string" } } });
+  const q = positionals.join(" ").trim().toLowerCase();
+  const { map } = await openProject(values.project);
+  const hits = !q ? [] : map.processes.filter((p) => p.id === q || p.name.toLowerCase() === q);
+  const near = hits.length || !q ? hits : map.processes.filter((p) => p.name.toLowerCase().includes(q));
+  if (near.length !== 1) fail(`${near.length ? `${near.length} journeys match` : q ? `no journey '${q}'` : "name a journey"}. Pick one:\n${(near.length ? near : map.processes).slice(0, 30).map((p) => `  ${p.id}  ${p.name}`).join("\n")}`);
+  const { changeBrief } = await import("./shared/explain.js");
+  process.stdout.write(changeBrief(map, near[0]!));
+}
+
+async function turnNoteCmd(argv: string[]): Promise<void> {
   const { values } = parseArgs({ args: argv, strict: true, options: { project: { type: "string" } } });
-  const { doctor } = await import("./doctor.js");
+  const { turnNote } = await import("./turn.js");
+  const line = await turnNote(await projectRoot(values.project)).catch(() => null);
+  // Claude Code shows this line to the user; it does not go to the model.
+  if (line) process.stdout.write(JSON.stringify({ systemMessage: `${PRODUCT}: ${line}` }), () => process.exit(0));
+  else process.exit(0);
+}
+
+async function storage(how: "split" | "one", argv: string[]): Promise<void> {
+  const { values } = parseArgs({ args: argv, strict: true, options: { project: { type: "string" }, yes: { type: "boolean" } } });
+  const { root } = await openProject(values.project);
+  if (how === "split") say("Everyone who works on this map needs flow-diag 1.0.0-rc.4 or newer; older versions refuse to open it.");
+  if (!(await confirm(how === "split" ? "Store the map as one file per journey and code path?" : "Store the map as one file again?", values.yes))) return;
+  // Without a save date in the files, the commit the map was made from has to be written down.
+  const { markChecked } = await import("./changes.js");
+  const done = await storeAs(root, how, async (m) => (m.checked ? m : markChecked(root, m, []))).catch((e: Error) => fail(e.message));
+  if (done === "already") return say(how === "split" ? "It is already stored that way." : "It is already one file.");
+  say(how === "split" ? `Done. Commit the whole .flow-diag folder. To go back: ${PRODUCT} join` : "Done.");
+}
+
+async function publishCmd(argv: string[]): Promise<void> {
+  const { values } = parseArgs({ args: argv, strict: true, options: { project: { type: "string" }, out: { type: "string" }, anyway: { type: "boolean" } } });
+  const { root, map } = await openProject(values.project);
+  const { publish } = await import("./publish.js");
+  const r = await publish(root, map, { ...(values.out ? { out: path.resolve(values.out) } : {}), anyway: !!values.anyway });
+  if (r.findings.length) {
+    say(`Before you share this, look at (${r.findings.length}):`);
+    for (const f of r.findings.slice(0, 40)) say(`  ${f.where}: ${f.what}: ${f.shown}`);
+    if (r.findings.length > 40) say(`  ...and ${r.findings.length - 40} more`);
+  }
+  if (!r.file) fail(r.findings.some((f) => f.secret) ? "not written: it looks like a password or key is in the text. Ask your agent to take it out of the map, and change that key." : "not written. Have your agent reword these in the map, or add --anyway if they may be public.");
+  say(`${r.findings.length ? "" : "No keys, internal addresses or personal data found.\n"}Wrote ${r.file} (${Math.round(r.bytes! / 1024)} KB). It holds everyday words only: no code, files or links to code.\nNothing was uploaded: send the file, or put it on any web server. ${r.plain}% of the text is written in plain words${r.plain < 100 ? "; the rest is a general sentence" : ""}.`);
+}
+
+async function doctorCmd(argv: string[]): Promise<void> {
+  const { values } = parseArgs({ args: argv, strict: true, options: { project: { type: "string" }, report: { type: "boolean" } } });
+  const { doctor, problemReport } = await import("./doctor.js");
+  if (values.report) return say(await problemReport(await projectRoot(values.project)));
   const checks = await doctor(await projectRoot(values.project), resolvePort());
   for (const c of checks) say(`${{ ok: "  ok ", warn: "  !  ", bad: "  X  " }[c.state]} ${c.text}${c.fix ? `\n        To fix: ${c.fix}` : ""}`);
   if (checks.some((c) => c.state === "bad")) process.exit(1);
 }
 
 async function setup(argv: string[]): Promise<void> {
-  const { values } = parseArgs({ args: argv, strict: true, options: { project: { type: "string" }, file: { type: "string" }, "git-hook": { type: "boolean" }, yes: { type: "boolean" } } });
+  const { values } = parseArgs({ args: argv, strict: true, options: { project: { type: "string" }, file: { type: "string" }, "git-hook": { type: "boolean" }, "turn-note": { type: "boolean" }, off: { type: "boolean" }, yes: { type: "boolean" } } });
   const { AGENT_TEXT, planAgentText, planHook, writePlan } = await import("./setup.js");
   const root = await projectRoot(values.project);
+  if (values["turn-note"]) {
+    const { setTurnNote, turnState } = await import("./turn.js");
+    const on = !!(await turnState(root));
+    if (values.off || on) {
+      if (values.off) await setTurnNote(root, false);
+      say(values.off ? "The note after each turn is off." : `The note after each turn is already on. To turn it off: ${PRODUCT} setup --turn-note --off`);
+      return;
+    }
+    say("After a turn that changed code, the Claude Code plugin will show one line with the journeys affected.\nIt uses no AI, runs on this computer only, and says nothing when nothing is affected.\n");
+    if (!(await confirm("Turn it on for this project?", values.yes))) return;
+    await setTurnNote(root, true);
+    say("Done.");
+    return;
+  }
   const hook = values["git-hook"];
   const plan = await (hook ? planHook(root) : planAgentText(root, values.file)).catch((e: Error) => fail(e.message));
   if (plan.before === plan.after) {
@@ -415,6 +487,11 @@ async function main(): Promise<void> {
   if (first === "check") return check(rest);
   if (first === "impact") return impact(rest);
   if (first === "explain") return explainCmd(rest);
+  if (first === "split") return storage("split", rest);
+  if (first === "join") return storage("one", rest);
+  if (first === "publish") return publishCmd(rest);
+  if (first === "before") return before(rest);
+  if (first === "turn-note") return turnNoteCmd(rest);
   if (first === "doctor") return doctorCmd(rest);
   if (first === "setup") return setup(rest);
   if (first === "serve") return serve(rest);

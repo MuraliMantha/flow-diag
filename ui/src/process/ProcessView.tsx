@@ -1,6 +1,6 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { FlowMap, Process } from "../../../src/shared/schema";
-import { nodePath, swimlaneLayout, type LaneNode } from "../../../src/shared/swimlane";
+import { foldText, nodePath, swimlaneLayout, unfoldFor, type LaneNode } from "../../../src/shared/swimlane";
 import { KindIcon } from "../arch/KindIcon";
 import { usePanZoom, useZoomKeys } from "../arch/usePanZoom";
 import { useDrawerWidth } from "../components/Workspace";
@@ -14,8 +14,8 @@ interface Props {
   /** The path being played (happy path or the picked branches). */
   path: string[];
   onSelect: (id: string | null) => void;
-  /** Show every way it can fail, or fold them behind "+2 ways this can fail". */
-  showFailures: boolean;
+  /** Show every way through, or only the main one with the rest behind "+2 other ways". */
+  showAll: boolean;
   fitKey: string;
   /** Simple view: no word about code. */
   plain?: boolean;
@@ -30,20 +30,21 @@ const TYPE_NAME: Record<LaneNode["type"], string> = {
   failure: "Failure",
 };
 
-export function ProcessView({ map, process, selected, path, onSelect, showFailures, fitKey, plain }: Props) {
+export function ProcessView({ map, process, selected, path, onSelect, showAll, fitKey, plain }: Props) {
   const [opened, setOpened] = useState<ReadonlySet<string>>(new Set());
-  useEffect(() => setOpened(new Set()), [process.id, showFailures]);
+  useEffect(() => setOpened(new Set()), [process.id, showAll]);
   const lay = useMemo(() => {
-    if (showFailures) return swimlaneLayout(map, process);
+    if (showAll) return swimlaneLayout(map, process);
     const base = swimlaneLayout(map, process, { open: opened });
     // Never leave the selected step (from a link, a search or a picked branch) hidden.
-    const need = selected ? base.folds.filter((f) => !f.open && f.nodes.includes(selected)).map((f) => f.from) : [];
+    const need = selected && !base.nodes.some((n) => n.id === selected) ? unfoldFor(process, selected) : [];
     return need.length ? swimlaneLayout(map, process, { open: new Set([...opened, ...need]) }) : base;
-  }, [map, process, opened, showFailures, selected]);
+  }, [map, process, opened, showAll, selected]);
   const pz = usePanZoom();
   const { open, refit, room } = pz;
   const fitted = useRef<string | null>(null);
   const [scrollTop, setScrollTop] = useState(0);
+  const [legend, setLegend] = useState(false);
   const byId = useMemo(() => new Map(process.nodes.map((n) => [n.id, n])), [process]);
   const onPath = useMemo(() => new Set(path), [path]);
   const pathEdges = useMemo(() => new Set(path.slice(1).map((id, i) => `${path[i]}>${id}`)), [path]);
@@ -112,6 +113,9 @@ export function ProcessView({ map, process, selected, path, onSelect, showFailur
                     </g>
                   );
                 })}
+                {lay.joins.map((j) => (
+                  <circle key={`j-${j.to}`} className="proc-join" cx={j.x} cy={j.y} r={4.5} />
+                ))}
                 {lay.edges.map(({ id, tag }) =>
                   tag ? (
                     <g key={`l-${id}`} className={`proc-branch${pathEdges.has(id) ? " is-path" : ""}`} transform={`translate(${tag.x}, ${tag.y - tag.h / 2})`}>
@@ -161,13 +165,13 @@ export function ProcessView({ map, process, selected, path, onSelect, showFailur
                 );
               })}
 
-              {showFailures
+              {showAll
                 ? null
                 : lay.folds.map((f) => (
                     <button
                       key={f.from}
                       type="button"
-                      className={`proc-fold${f.open ? " is-open" : ""}`}
+                      className={`proc-fold${f.open ? " is-open" : ""}${f.count ? "" : " is-other"}`}
                       style={{ left: f.x, top: f.y }}
                       aria-expanded={f.open}
                       onClick={() => {
@@ -180,13 +184,28 @@ export function ProcessView({ map, process, selected, path, onSelect, showFailur
                         });
                       }}
                     >
-                      {f.open ? "Hide failures" : `+${f.count} way${f.count === 1 ? "" : "s"} this can fail`}
+                      {f.open ? "Show less" : foldText(f)}
                     </button>
                   ))}
             </div>
           </div>
         </div>
       </div>
+      {legend ? (
+        <div className="seq-legend proc-legend" aria-label="Legend">
+          <button type="button" className="icon-btn icon-btn-sm" onClick={() => setLegend(false)} aria-label="Hide the legend">
+            ×
+          </button>
+          <span><svg width="26" height="8" aria-hidden="true"><line x1="1" y1="4" x2="25" y2="4" className="proc-key is-main" /></svg>the usual way</span>
+          <span><svg width="26" height="8" aria-hidden="true"><line x1="1" y1="4" x2="25" y2="4" className="proc-key" /></svg>another way</span>
+          <span><svg width="26" height="8" aria-hidden="true"><line x1="1" y1="4" x2="25" y2="4" className="proc-key is-back" /></svg>goes back to an earlier step</span>
+          <span><svg width="12" height="12" aria-hidden="true"><circle cx="6" cy="6" r="4.5" className="proc-join" /></svg>ways come together</span>
+        </div>
+      ) : (
+        <button type="button" className="btn arch-legend-show" onClick={() => setLegend(true)}>
+          What do the lines mean?
+        </button>
+      )}
       <ZoomControls pz={pz} width={lay.width} height={lay.height} />
     </div>
   );

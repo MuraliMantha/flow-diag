@@ -76,6 +76,23 @@ export function meaningful(lines: string[], file: string): string[] {
   return out;
 }
 
+const COMMENT: Array<[RegExp, RegExp]> = [
+  [/^(?:sql|lua|hs|elm)$/, /^--/],
+  [/^(?:html?|xml|vue|svelte|md)$/, /^<!--(?:(?!-->).)*(?:-->)?$/],
+  [/^(?:tsx|jsx)$/, /^\{\s*\/\*(?:(?!\*\/).)*\*\/\s*\}$/],
+  [/^(?:php|rake|env|ini|conf|dockerfile|r|pl|ex|exs)$/, /^#(?![!\[])/],
+];
+
+/** Why a line says nothing on its own, or null when there is code on it. */
+export function emptyAt(line: string, file: string): string | null {
+  const t = line.trim();
+  if (!t) return "it is blank";
+  const ext = file.toLowerCase().match(/\.(\w+)$/)?.[1] ?? "";
+  if (/^[)}\]]+[;,]?$/.test(t) || (/^(?:rb|lua)$/.test(ext) && t === "end")) return "only a closing bracket is there";
+  if (!meaningful([line], file).length || COMMENT.some(([e, re]) => e.test(ext) && re.test(t))) return "only a comment is there";
+  return null;
+}
+
 const short = (s: string) => createHash("sha1").update(s).digest("hex").slice(0, 8);
 const GONE = "--------";
 

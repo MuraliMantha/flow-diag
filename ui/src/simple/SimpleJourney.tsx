@@ -9,7 +9,8 @@ interface Props {
   process: Process;
   selected: string | null;
   onSelect: (id: string | null) => void;
-  onTechnical: () => void;
+  /** Missing on a shared page: there is nothing technical to open. */
+  onTechnical?: () => void;
 }
 
 const ENDS: Record<string, string> = { failure: "It stops here", end: "Done" };
@@ -60,9 +61,11 @@ export function SimpleJourney({ map, process, selected, onSelect, onTechnical }:
           </>
         ) : null}
         {!node.detail && !node.why && !behind.length && !wrong.length ? <p>{node.type === "start" ? "The journey starts here." : node.type === "end" ? "The journey ends here." : "Nothing more is written about this step yet."}</p> : null}
-        <button type="button" className="link-btn" onClick={onTechnical}>
-          See the technical details
-        </button>
+        {onTechnical ? (
+          <button type="button" className="link-btn" onClick={onTechnical}>
+            See the technical details
+          </button>
+        ) : null}
       </div>
     );
   };

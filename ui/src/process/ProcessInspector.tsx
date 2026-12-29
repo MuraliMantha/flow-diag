@@ -1,3 +1,5 @@
+import { useState } from "react";
+import { changeBrief } from "../../../src/shared/explain";
 import type { FlowMap, Process } from "../../../src/shared/schema";
 import { nextOf } from "../../../src/shared/swimlane";
 
@@ -80,7 +82,7 @@ export function ProcessInspector({ map, process, selected, picks, onSelect, onPi
               );
             })
           ) : (
-            <p className="body muted">{node.type === "decision" || node.type === "end" || node.type === "failure" ? "A business outcome or choice; the steps around it show the code." : "No code is linked to this step yet."}</p>
+            <p className="body muted">{node.type === "start" || node.type === "end" ? "This is where the journey " + (node.type === "start" ? "starts" : "ends") + "; the steps around it show the code." : `No code is linked to this ${node.type === "decision" ? "decision" : node.type === "failure" ? "failure" : "step"} yet. Ask your agent to link it.`}</p>
           )}
         </section>
       </aside>
@@ -120,6 +122,7 @@ export function ProcessInspector({ map, process, selected, picks, onSelect, onPi
             </ul>
           </>
         ) : null}
+        <BeforeChange map={map} process={process} />
         <details className="fold">
           <summary>All steps <span className="count">{process.nodes.length}</span></summary>
         <ol className="step-list">
@@ -143,5 +146,33 @@ export function ProcessInspector({ map, process, selected, picks, onSelect, onPi
         </ul>
       </section>
     </aside>
+  );
+}
+
+/** The rules, files and failure cases of a journey, to paste into any agent. */
+function BeforeChange({ map, process }: { map: FlowMap; process: Process }) {
+  const [note, setNote] = useState("");
+  const brief = changeBrief(map, process);
+  return (
+    <details className="fold before-change">
+      <summary>Before you change this</summary>
+      <p className="body muted">The rules, files and failure cases of this journey. Paste it into your agent before you ask for a change.</p>
+      <button
+        type="button"
+        className="btn"
+        onClick={() =>
+          void navigator.clipboard.writeText(brief).then(
+            () => setNote("Copied"),
+            () => setNote("Could not copy. Select the text below."),
+          )
+        }
+      >
+        Copy
+      </button>{" "}
+      <span role="status" className="muted small">
+        {note}
+      </span>
+      <pre className="before-text" tabIndex={0}>{brief}</pre>
+    </details>
   );
 }

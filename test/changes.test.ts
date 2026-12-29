@@ -12,7 +12,7 @@ import { isSecretPath, previewCode } from "../src/preview.js";
 import { planRepair } from "../src/refs.js";
 import { planAgentText, planHook, writePlan } from "../src/setup.js";
 import { mapChecklist, pathsThrough } from "../src/shared/checklist.js";
-import { explain, explainText } from "../src/shared/explain.js";
+import { changeBrief, explain, EXPLAIN_MAX, explainText } from "../src/shared/explain.js";
 import { impactMarkdown, impactText } from "../src/shared/impact.js";
 import { validateMap, type FlowMap } from "../src/shared/schema.js";
 import { bigMap } from "./big-map.js";
@@ -165,7 +165,7 @@ describe("impact", () => {
   });
   it("keeps markup, links and mentions out of the pull request comment", () => {
     const evil = "<img src=x> @everyone [a](http://x.y) | `c`\n# h";
-    const md = impactMarkdown({ known: ["a"], unknown: [evil], traces: [], journeys: [{ id: "x", name: evil, area: "a", reach: "lines", steps: [{ id: "s", label: evil, reach: "lines" }], rules: [evil] }] });
+    const md = impactMarkdown({ known: ["a"], unknown: [evil], tests: [], other: [], traces: [], journeys: [{ id: "x", name: evil, area: "a", reach: "lines", steps: [{ id: "s", label: evil, reach: "lines" }], rules: [evil] }] });
     assert.ok(!/<img|@everyone|\]\(http|\n# h/.test(md), md);
   });
 });
@@ -224,7 +224,7 @@ describe("link repair", () => {
     await put(root, { "orders.py": far + ORDERS });
     const m = dated(map());
     const plan = await planRepair(root, m);
-    assert.equal(plan.moves.length, 3);
+    assert.equal(plan.moves.length, 6);
     assert.deepEqual(plan.review.map((r) => r.where), ["module orders"]);
     assert.equal(plan.map.traces[0]!.steps[0]!.code![0], "orders.py:64");
     assert.equal(plan.map.traces[2]!.steps[0]!.code![0], "orders.py:73");
@@ -324,12 +324,27 @@ describe("explain and test checklist", () => {
   it("answers for a topic, a file and an entry point", () => {
     const m = map();
     assert.deepEqual(explain(m, "orders.py").journeys.map((j) => j.id), ["create", "cancel", "receipt"]);
-    assert.match(explainText(m, explain(m, "receipt")), /rule: Rule of receipt[\s\S]*can fail: Refused[\s\S]*orders\.py:13/);
+    assert.match(explainText(m, explain(m, "receipt")), /Rules that must stay true:\n- Rule of receipt[\s\S]*orders\.py:13[\s\S]*can fail: Refused/);
     assert.match(explainText(m, explain(m, "zebra")), /^Unknown/);
     const big = bigMap();
     const e = big.inventory[0]!;
     assert.ok(explain(big, e.name).traces.length >= 1);
     assert.ok(explain(big, e.name.replace("POST ", "")).traces.length >= 1);
+  });
+  it("keeps an answer short, and says when it was cut", () => {
+    const big = bigMap();
+    for (const q of ["order", "a", big.processes[0]!.name, big.domains[0]!.name]) assert.ok(explainText(big, explain(big, q)).length <= EXPLAIN_MAX, q);
+    const m = map();
+    m.processes.forEach((p, i) => (p.rules = Array.from({ length: 20 }, (_, n) => `Rule ${i}-${n} ${"x".repeat(200)}`)));
+    const t = explainText(m, explain(m, "orders.py"));
+    assert.ok(t.length <= EXPLAIN_MAX && t.length > EXPLAIN_MAX - 600, String(t.length));
+    assert.match(t, /Shortened/);
+  });
+  it("writes what to know before changing a journey", () => {
+    const m = map();
+    const brief = changeBrief(m, m.processes.find((p) => p.id === "receipt")!);
+    assert.match(brief, /^# Before you change: [\s\S]*Rule of receipt[\s\S]*- Refused[\s\S]*- orders\.py \(line 13/);
+    assert.match(changeBrief(m, { ...m.processes[0]!, rules: [], traces: [], nodes: [] }), /None written down[\s\S]*No code is linked/);
   });
   it("lists every way through, failures and loops included, and stays bounded", () => {
     const { cases } = pathsThrough(map().processes[0]!);

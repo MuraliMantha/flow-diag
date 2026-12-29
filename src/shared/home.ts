@@ -24,28 +24,35 @@ function traceIds(p: Process): Set<string> {
 }
 
 /**
- * The journeys to read first. The rule (also shown on the page): journeys a
+ * The journeys to read first: the most important ones, and among equals one
+ * per business area until every area had a turn. Within an area, journeys a
  * person starts come before automatic ones, then the ones that cover the most
- * entry points; one per business area until every area had a turn.
+ * entry points.
  */
 export function keyJourneys(map: FlowMap, max = 6): HomeJourney[] {
+  return inOrder(map, map.processes).slice(0, max);
+}
+
+/** The order holds for the journeys given: another user's journeys take no turn here. */
+function inOrder(map: FlowMap, journeys: Process[]): HomeJourney[] {
   const covers = new Map(map.traces.map((t) => [t.id, new Set(t.covers.map((c) => `${c.kind} ${c.name.toLowerCase()}`))]));
   const people = new Set(map.actors.filter((a) => a.kind === "person").map((a) => a.id));
   const areaName = new Map(map.domains.map((d) => [d.id, d.name]));
-  const all = map.processes.map((p) => {
+  const rank = (p: Process) => p.importance ?? 2;
+  const all = journeys.map((p) => {
     const entries = new Set([...traceIds(p)].flatMap((t) => [...(covers.get(t) ?? [])])).size;
     return { p, entries, person: people.has(p.actor) && p.trigger.kind === "user-action" };
   });
-  all.sort((a, b) => (a.p.importance ?? 2) - (b.p.importance ?? 2) || Number(b.person) - Number(a.person) || b.entries - a.entries || a.p.name.localeCompare(b.p.name));
+  all.sort((a, b) => Number(b.person) - Number(a.person) || b.entries - a.entries || a.p.name.localeCompare(b.p.name));
   const seen = new Map<string, number>();
   const turn = all.map((x) => {
-    const n = seen.get(x.p.area) ?? 0;
-    seen.set(x.p.area, n + 1);
+    const key = `${rank(x.p)} ${x.p.area}`;
+    const n = seen.get(key) ?? 0;
+    seen.set(key, n + 1);
     return { ...x, n };
   });
   return turn
-    .sort((a, b) => a.n - b.n)
-    .slice(0, max)
+    .sort((a, b) => rank(a.p) - rank(b.p) || a.n - b.n)
     .map(({ p, entries }) => ({ id: p.id, name: p.name, area: p.area, areaName: areaName.get(p.area) ?? p.area, outcome: p.outcome, entries }));
 }
 
@@ -103,14 +110,13 @@ export interface HomeRole {
 /** Every journey under the person who starts it; what no person starts is "Runs by itself". */
 export function homeRoles(map: FlowMap): HomeRole[] {
   const people = new Map(map.actors.filter((a) => a.kind === "person").map((a) => [a.id, a.name]));
-  const ordered = keyJourneys(map, Number.POSITIVE_INFINITY);
   const byId = new Map(map.processes.map((p) => [p.id, p]));
-  const groups = new Map<string, HomeJourney[]>();
-  for (const j of ordered) {
-    const p = byId.get(j.id)!;
+  const own = new Map<string, Process[]>();
+  for (const p of map.processes) {
     const role = people.has(p.actor) ? p.actor : "";
-    groups.set(role, [...(groups.get(role) ?? []), j]);
+    own.set(role, [...(own.get(role) ?? []), p]);
   }
+  const groups = new Map([...own].map(([role, list]) => [role, inOrder(map, list)]));
   const core = (id: string) => groups.get(id)!.filter((j) => byId.get(j.id)!.importance === 1).length;
   const roles = [...people].filter(([id]) => groups.has(id)).map(([id, name]) => ({ id, name, journeys: groups.get(id)! }));
   roles.sort((a, b) => core(b.id) - core(a.id));

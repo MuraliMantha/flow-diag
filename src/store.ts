@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { gunzipSync, gzipSync } from "node:zlib";
 import { retryBusy, withLock } from "./lock.js";
+import { finishPending, fromFiles, inOrder, isSplitIndex, mapSignature, newestChange, partsInTheWay, readFiles, removeParts, SPLIT_VERSION, writeFiles } from "./split.js";
 import { nameErrors } from "./shared/errors.js";
 import { migrateV1, type MigrationReport } from "./shared/migrate.js";
 import { SCHEMA_VERSION, validateMap, type FlowMap, type ValidationResult } from "./shared/schema.js";
@@ -69,6 +70,8 @@ export type ReadResult =
       modifiedAt: string;
       /** Set when the file is in an older format and was upgraded in memory. */
       migrated?: MigrationReport;
+      /** The map is stored as one file per journey and code path. */
+      split?: boolean;
     };
 
 /**
@@ -88,6 +91,7 @@ export function parseMap(
     if (!check.ok) return { ok: false, errors: check.errors.map((e) => `(after upgrading from v1) ${e}`) };
     return { ok: true, map: check.map, migrated: report };
   }
+  if (version === SPLIT_VERSION) return { ok: false, errors: ["this is only the index of a map stored as many files. Run 'flow-diag export --format json' in its project to get the whole map in one file"] };
   if (version !== SCHEMA_VERSION) {
     return { ok: false, errors: [`schemaVersion: expected 1 or ${SCHEMA_VERSION}, got ${JSON.stringify(version)}`] };
   }
@@ -106,6 +110,30 @@ export function serialiseMap(map: FlowMap): string {
   return `${JSON.stringify(map, null, 2)}\n`;
 }
 
+function safeJson(t: string | undefined): unknown {
+  try {
+    return JSON.parse((t ?? "").replace(/^\uFEFF/, ""));
+  } catch {
+    return undefined;
+  }
+}
+
+/** A map file named by the user, stored in either way. */
+export async function readMapFile(file: string): Promise<{ ok: true; map: FlowMap; migrated?: MigrationReport; split?: boolean } | { ok: false; errors: string[] }> {
+  let json: unknown;
+  try {
+    json = JSON.parse((await fs.readFile(file, "utf8")).replace(/^\uFEFF/, ""));
+  } catch (err) {
+    return { ok: false, errors: [`cannot read ${file}: ${(err as Error).message}`] };
+  }
+  if (!isSplitIndex(json)) return parseMap(json);
+  const joined = fromFiles(await readFiles(path.dirname(file)));
+  return joined.ok ? { ...joined, split: true } : joined;
+}
+
+/** Changes whenever the stored map does; empty when there is none. */
+export const mapStamp = (projectRoot: string): Promise<string> => mapSignature(path.join(projectRoot, MAP_DIR));
+
 export async function readMap(projectRoot: string): Promise<ReadResult> {
   const file = mapPath(projectRoot);
   let text: string;
@@ -123,6 +151,15 @@ export async function readMap(projectRoot: string): Promise<ReadResult> {
     json = JSON.parse(text.replace(/^﻿/, ""));
   } catch (err) {
     return { status: "invalid", file, errors: [`map.json is not valid JSON: ${(err as Error).message}`] };
+  }
+  if (isSplitIndex(json)) {
+    const dir = path.dirname(file);
+    const files = await readFiles(dir);
+    // Joined again between the two reads.
+    if (!isSplitIndex(safeJson(files.get("map.json")))) return readMap(projectRoot);
+    const joined = fromFiles(files);
+    if (!joined.ok) return { status: "invalid", file, errors: joined.errors };
+    return { status: "ok", file, map: joined.map, modifiedAt: new Date(await newestChange(dir)).toISOString(), split: true };
   }
   const result = parseMap(json);
   if (!result.ok) return { status: "invalid", file, errors: result.errors };
@@ -149,7 +186,8 @@ const localDir = (root: string) => path.join(root, MAP_DIR, "local");
 const backupDir = (root: string) => path.join(localDir(root), "backups");
 const KEEP = 20;
 
-async function ensureLocal(root: string): Promise<void> {
+/** The folder for things that belong to this computer only. */
+export async function ensureLocal(root: string): Promise<void> {
   await fs.mkdir(backupDir(root), { recursive: true });
   await fs.writeFile(path.join(localDir(root), ".gitignore"), "*\n", { flag: "wx" }).catch(() => {});
 }
@@ -159,7 +197,10 @@ async function ensureLocal(root: string): Promise<void> {
  * so two agents never overwrite each other's work.
  */
 export async function withMap<T>(projectRoot: string, work: () => Promise<T>): Promise<T> {
-  return withLock(path.join(homeDir(), "locks", `${projectId(projectRoot)}.lock`), work);
+  return withLock(path.join(homeDir(), "locks", `${projectId(projectRoot)}.lock`), async () => {
+    await finishPending(path.join(projectRoot, MAP_DIR), writeAtomic);
+    return work();
+  });
 }
 
 export interface Backup {
@@ -178,8 +219,14 @@ export async function listBackups(projectRoot: string): Promise<Backup[]> {
 
 /** Keep the version that is about to be replaced: the last 20, and the last one of each of the past 7 days. */
 async function backup(projectRoot: string): Promise<void> {
-  const text = await fs.readFile(mapPath(projectRoot)).catch(() => null);
+  let text: Buffer | string | null = await fs.readFile(mapPath(projectRoot)).catch(() => null);
   if (!text) return;
+  // A backup is always the whole map in one file.
+  if (isSplitIndex(safeJson(text.toString("utf8")))) {
+    const now = await readMap(projectRoot);
+    if (now.status !== "ok") return;
+    text = serialiseMap(now.map);
+  }
   await ensureLocal(projectRoot);
   await fs.writeFile(path.join(backupDir(projectRoot), `${Date.now()}-${randomUUID().slice(0, 6)}.json.gz`), gzipSync(text, { level: 1 }));
   const days = new Set<string>();
@@ -196,8 +243,12 @@ async function backup(projectRoot: string): Promise<void> {
 export async function restoreBackup(projectRoot: string, from: Backup): Promise<void> {
   await withMap(projectRoot, async () => {
     const text = gunzipSync(await fs.readFile(from.file)).toString("utf8");
+    const split = isSplitIndex(safeJson(await fs.readFile(mapPath(projectRoot), "utf8").catch(() => "")));
+    const old = split ? parseMap(safeJson(text)) : null;
+    if (old && !old.ok) throw new Error(`That version cannot be read: ${old.errors[0]}`);
     await backup(projectRoot);
-    await writeAtomic(mapPath(projectRoot), text);
+    if (old?.ok) await writeFiles(path.join(projectRoot, MAP_DIR), old.map, writeAtomic);
+    else await writeAtomic(mapPath(projectRoot), text);
   });
 }
 
@@ -233,6 +284,8 @@ export async function writeMap(
 
   // An identical save leaves the file alone, so maps diff cleanly in git.
   const current = onDisk ?? (await readMap(projectRoot).catch(() => null));
+  const split = current?.status === "ok" ? !!current.split : isSplitIndex(safeJson(await fs.readFile(file, "utf8").catch(() => "")));
+  if (split) result.map = inOrder(result.map);
   if (current?.status === "ok" && !current.migrated && contentKey(current.map) === contentKey(result.map)) {
     return { ok: true, map: current.map, file, changed: false };
   }
@@ -243,8 +296,34 @@ export async function writeMap(
     ...(generator ? { generator } : {}),
   };
   await backup(projectRoot);
-  await writeAtomic(file, serialiseMap(map));
+  if (split) {
+    await ensureLocal(projectRoot);
+    await writeFiles(path.dirname(file), map, writeAtomic);
+  } else await writeAtomic(file, serialiseMap(map));
   return { ok: true, map, file, changed: true };
+}
+
+/** Store the map as one file per journey and code path, or as one file again. The map itself stays the same. */
+export async function storeAs(projectRoot: string, how: "split" | "one", prepare: (map: FlowMap) => Promise<FlowMap> = async (m) => m): Promise<"done" | "already"> {
+  return withMap(projectRoot, async () => {
+    const now = await readMap(projectRoot);
+    if (now.status === "missing") throw new Error(`no map at ${now.file}`);
+    if (now.status === "invalid") throw new Error(`the map is invalid, so it is left as it is:\n${now.errors.slice(0, 10).join("\n")}`);
+    if (!!now.split === (how === "split")) return "already";
+    const dir = path.dirname(now.file);
+    if (how === "split") {
+      const there = await partsInTheWay(dir);
+      if (there.length) throw new Error(`these files are in the way, look at them first: ${there.slice(0, 5).join(", ")}${there.length > 5 ? ` and ${there.length - 5} more` : ""}`);
+    }
+    await backup(projectRoot);
+    await ensureLocal(projectRoot);
+    if (how === "split") await writeFiles(dir, await prepare(now.map), writeAtomic);
+    else {
+      await writeAtomic(now.file, serialiseMap({ ...now.map, generatedAt: new Date().toISOString() }));
+      await removeParts(dir);
+    }
+    return "done";
+  });
 }
 
 export interface ProjectEntry {

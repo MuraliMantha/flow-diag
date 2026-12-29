@@ -109,6 +109,8 @@ export interface StaleRef {
 export interface RefReport {
   checked: number;
   stale: StaleRef[];
+  /** Links to a blank line, a comment or a bracket: for a look, never moved by itself. */
+  empty: StaleRef[];
   /** No referenced file exists here: the map is being viewed without its code. */
   noSource: boolean;
 }

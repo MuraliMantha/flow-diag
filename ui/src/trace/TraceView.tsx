@@ -19,7 +19,6 @@ interface Props {
   fitKey: string;
 }
 
-const HEAD_H = 52;
 
 export function TraceView({ map, trace, step, highlight, onStep, fitKey }: Props) {
   const pz = usePanZoom();
@@ -46,7 +45,7 @@ export function TraceView({ map, trace, step, highlight, onStep, fitKey }: Props
     if (!el || target === null) return;
     const top = (lay.stepTop[target] ?? 0) * pz.zoom;
     const bottom = top + 90 * pz.zoom;
-    const head = HEAD_H + 16;
+    const head = lay.headerHeight - 12 + 16;
     if (top - head < el.scrollTop || bottom > el.scrollTop + el.clientHeight) {
       el.scrollTo({ top: Math.max(0, top - head - 40), behavior: prefersReducedMotion() ? "auto" : "smooth" });
     }
@@ -58,13 +57,14 @@ export function TraceView({ map, trace, step, highlight, onStep, fitKey }: Props
     for (const n of marked) {
       const rows = lay.rows.filter((r): r is Exclude<SeqRow, { type: "break" }> => r.type !== "break" && r.n === n);
       if (!rows.length) continue;
-      out.push({ n, y0: Math.min(...rows.map((r) => r.y)) - 34, y1: Math.max(...rows.map((r) => r.y)) + 12 });
+      out.push({ n, y0: Math.min(...rows.map((r) => (r.type === "step" ? r.top - 4 : r.y - 34))), y1: Math.max(...rows.map((r) => r.y)) + 12 });
     }
     return out;
   }, [lay, marked]);
 
+  const headH = lay.headerHeight - 12;
   const steps = trace.steps;
-  const showSticky = scroll.top > (HEAD_H + 12) * pz.zoom;
+  const showSticky = scroll.top > (headH + 12) * pz.zoom;
 
   return (
     <div className="canvas seq-canvas" data-ready="1">
@@ -112,7 +112,7 @@ export function TraceView({ map, trace, step, highlight, onStep, fitKey }: Props
                 ))}
 
                 {lay.participants.map((p) => (
-                  <line key={`life-${p.id}`} className="seq-lifeline" x1={p.x} y1={HEAD_H + 10} x2={p.x} y2={lay.height - 30} />
+                  <line key={`life-${p.id}`} className="seq-lifeline" x1={p.x} y1={headH + 10} x2={p.x} y2={lay.height - 30} />
                 ))}
 
                 {lay.frames.map((f, i) => (
@@ -169,14 +169,14 @@ export function TraceView({ map, trace, step, highlight, onStep, fitKey }: Props
                     return (
                       <g key={`step-${r.n}`} className={cls} data-step={r.n} data-no-pan {...a11y}>
                         <title>{`${r.n}. ${s.label}`}</title>
-                        <rect className="seq-hit" x={x - 14} y={y0 - 22} width={lay.colWidth / 2 + 40} height={Math.max(60, 30 + r.lines.length * 15)} />
+                        <rect className="seq-hit" x={x - 14} y={y0 - 22} width={lay.colWidth / 2 + 40} height={Math.max(60, r.ty - y0 + 30)} />
                         <path className="seq-line" d={`M ${x} ${y0} H ${x + 40} V ${r.y} H ${x + 3}`} markerEnd={marker} />
                         <circle className="seq-num" cx={x - 16} cy={y0} r={10} />
                         <text className="seq-num-text" x={x - 16} y={y0 + 4} textAnchor="middle">
                           {r.n}
                         </text>
-                        <Lines className="seq-label" lines={r.lines} x={x + 48} y={y0 + 10 + (r.lines.length - 1) * 15} />
-                        {r.likely ? <Badge x={x + 48} y={y0 + 16 + (r.lines.length - 1) * 15} /> : null}
+                        <StepText r={r} />
+                        {r.likely ? <Badge x={x + 48} y={r.ty + 6} /> : null}
                       </g>
                     );
                   }
@@ -186,14 +186,14 @@ export function TraceView({ map, trace, step, highlight, onStep, fitKey }: Props
                   return (
                     <g key={`step-${r.n}`} className={cls} data-step={r.n} data-no-pan {...a11y}>
                       <title>{`${r.n}. ${s.label}${s.condition ? ` [only when ${s.condition}]` : ""}`}</title>
-                      <rect className="seq-hit" x={left} y={r.y - 15 - r.lines.length * 15} width={span} height={25 + r.lines.length * 15} />
+                      <rect className="seq-hit" x={left} y={r.top - 2} width={span} height={r.y - r.top + 12} />
                       {r.likely ? <rect className="seq-likely-band" x={left + 4} y={r.y - 4} width={span - 8} height={8} rx={3} /> : null}
                       <line className="seq-line" x1={r.x1} y1={r.y} x2={r.x2 + (right ? -2 : 2)} y2={r.y} markerEnd={marker} />
                       <circle className="seq-num" cx={r.x1 + (right ? 16 : -16)} cy={r.y - 16} r={10} />
                       <text className="seq-num-text" x={r.x1 + (right ? 16 : -16)} y={r.y - 12} textAnchor="middle">
                         {r.n}
                       </text>
-                      <Lines className="seq-label" lines={r.lines} x={left + span / 2 + (right ? 12 : -12)} y={r.y - 10} anchor="middle" />
+                      <StepText r={r} />
                       {r.likely ? <Badge x={left + span / 2 - 22} y={r.y + 6} /> : null}
                     </g>
                   );
@@ -201,7 +201,7 @@ export function TraceView({ map, trace, step, highlight, onStep, fitKey }: Props
               </svg>
 
               {lay.participants.map((p) => (
-                <ParticipantHead key={p.id} p={p} width={lay.colWidth - 16} top={6} />
+                <ParticipantHead key={p.id} p={p} width={lay.colWidth - 16} height={headH} icon={lay.icons} />
               ))}
             </div>
           </div>
@@ -209,15 +209,17 @@ export function TraceView({ map, trace, step, highlight, onStep, fitKey }: Props
       </div>
 
       {showSticky ? (
-        <div className="seq-sticky" aria-hidden="true">
+        <div className="seq-sticky" aria-hidden="true" style={{ height: 14 + 15 * Math.max(...lay.participants.map((p) => p.lines.length)) }}>
           <div style={{ transform: `translateX(${-scroll.left}px)`, width: lay.width * pz.zoom, position: "relative", height: "100%" }}>
             {lay.participants.map((p) => (
               <span
                 key={p.id}
                 className={`seq-sticky-name tone-text-${tone({ type: p.type === "unknown" ? "module" : p.type, kind: p.kind, external: p.external })}`}
-                style={{ left: p.x * pz.zoom, maxWidth: lay.colWidth * pz.zoom - 8 }}
+                style={{ left: p.x * pz.zoom, fontSize: Math.max(11, 12 * Math.min(1, pz.zoom)) }}
               >
-                {p.name}
+                {p.lines.map((l) => (
+                  <span key={l}>{l}</span>
+                ))}
               </span>
             ))}
           </div>
@@ -245,15 +247,26 @@ export function TraceView({ map, trace, step, highlight, onStep, fitKey }: Props
 }
 
 /** Wrapped text that ends at `y` (the last line's baseline). Hidden from screen readers: the step itself has the full label. */
-function Lines({ lines, x, y, anchor, className }: { lines: string[]; x: number; y: number; anchor?: "middle"; className?: string }) {
+function Lines({ lines, x, y, anchor, className, gap = 15 }: { lines: string[]; x: number; y: number; anchor?: "middle"; className?: string; gap?: number }) {
   return (
     <text className={className} aria-hidden="true" textAnchor={anchor}>
       {lines.map((l, i) => (
-        <tspan key={i} x={x} y={y - (lines.length - 1 - i) * 15}>
+        <tspan key={i} x={x} y={y - (lines.length - 1 - i) * gap}>
           {l}
         </tspan>
       ))}
     </text>
+  );
+}
+
+/** The plain sentence, and the code name under it. */
+function StepText({ r }: { r: Extract<SeqRow, { type: "step" }> }) {
+  const under = r.code.length * 14 + (r.code.length ? 2 : 0);
+  return (
+    <>
+      <Lines className={`seq-label${r.code.length ? " is-plain" : ""}`} lines={r.lines} x={r.tx} y={r.ty - under} {...(r.self ? {} : { anchor: "middle" as const })} />
+      {r.code.length ? <Lines className="seq-code" lines={r.code} x={r.tx} y={r.ty} gap={14} {...(r.self ? {} : { anchor: "middle" as const })} /> : null}
+    </>
   );
 }
 
@@ -268,13 +281,15 @@ function Badge({ x, y }: { x: number; y: number }) {
   );
 }
 
-function ParticipantHead({ p, width, top }: { p: ReturnType<typeof sequenceLayout>["participants"][number]; width: number; top: number }) {
+function ParticipantHead({ p, width, height, icon }: { p: ReturnType<typeof sequenceLayout>["participants"][number]; width: number; height: number; icon: boolean }) {
   const t = tone({ type: p.type === "unknown" ? "module" : p.type, kind: p.kind, external: p.external });
   return (
-    <div className={`seq-head arch-node tone-${t}${p.type === "actor" ? " is-actor" : ""}`} style={{ left: p.x - width / 2, top, width, height: HEAD_H }} title={p.sub ? `${p.name} · ${p.sub}` : p.name}>
-      <span className="arch-node-icon">
-        <KindIcon name={iconKey(p.type === "unknown" ? "container" : p.type, p.kind)} />
-      </span>
+    <div className={`seq-head arch-node tone-${t}${p.type === "actor" ? " is-actor" : ""}`} style={{ left: p.x - width / 2, top: 6, width, height }} title={p.sub ? `${p.name} · ${p.sub}` : p.name}>
+      {icon ? (
+        <span className="arch-node-icon">
+          <KindIcon name={iconKey(p.type === "unknown" ? "container" : p.type, p.kind)} />
+        </span>
+      ) : null}
       <span className="arch-node-text">
         <span className="arch-node-name">{p.name}</span>
         {p.sub ? <span className="arch-node-sub">{p.sub}</span> : null}

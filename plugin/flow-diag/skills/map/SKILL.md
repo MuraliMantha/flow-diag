@@ -2,7 +2,7 @@
 name: map
 description: Map this project with flow-diag as three linked views (architecture from deployed containers down to modules, technical traces of every page, endpoint, job, webhook and consumer, and business processes in plain words), then open it in the browser. Resumes where the last run stopped. Use when the user wants to understand, explain, document or visualise how the project works, its architecture, its business flows, or how a request flows through the code.
 argument-hint: "[area to map, e.g. billing]"
-allowed-tools: Read Grep Glob mcp__plugin_flow-diag_flow-diag__get_status mcp__plugin_flow-diag_flow-diag__get_map mcp__plugin_flow-diag_flow-diag__save_architecture mcp__plugin_flow-diag_flow-diag__save_inventory mcp__plugin_flow-diag_flow-diag__save_trace mcp__plugin_flow-diag_flow-diag__save_process mcp__plugin_flow-diag_flow-diag__ignore_entries mcp__plugin_flow-diag_flow-diag__delete mcp__plugin_flow-diag_flow-diag__check_refs mcp__plugin_flow-diag_flow-diag__open_map mcp__plugin_flow-diag_flow-diag__refresh_links mcp__plugin_flow-diag_flow-diag__mark_checked mcp__plugin_flow-diag_flow-diag__get_plain_todo mcp__plugin_flow-diag_flow-diag__save_plain
+allowed-tools: Read Grep Glob mcp__plugin_flow-diag_flow-diag__get_status mcp__plugin_flow-diag_flow-diag__get_map mcp__plugin_flow-diag_flow-diag__save_architecture mcp__plugin_flow-diag_flow-diag__save_inventory mcp__plugin_flow-diag_flow-diag__save_trace mcp__plugin_flow-diag_flow-diag__save_process mcp__plugin_flow-diag_flow-diag__ignore_entries mcp__plugin_flow-diag_flow-diag__delete mcp__plugin_flow-diag_flow-diag__check_refs mcp__plugin_flow-diag_flow-diag__open_map mcp__plugin_flow-diag_flow-diag__refresh_links mcp__plugin_flow-diag_flow-diag__mark_checked mcp__plugin_flow-diag_flow-diag__get_plain_todo mcp__plugin_flow-diag_flow-diag__save_plain mcp__plugin_flow-diag_flow-diag__spot_check
 ---
 
 # Map this project with flow-diag
@@ -27,7 +27,7 @@ Worked examples of every tool call, for two common stacks: [Django + Celery](ref
 
 If the map is complete and only the code moved on, use `/flow-diag:refresh` instead.
 
-Call `get_status`. It lists each phase as done or not, the coverage per area, and what to do next. Continue from the first incomplete phase. Keep existing ids stable: rename by changing `name`, never `id`.
+Call `get_status`. It lists each phase as done or not, the coverage per area, and what to do next. It also gives the size of the work left ("94 entry points to trace in 5 areas"). When it calls the run big, tell the user that size and that they can do one area at a time (`/flow-diag:map billing`), then go on unless they stop you. Continue from the first incomplete phase. Keep existing ids stable: rename by changing `name`, never `id`.
 
 If it says the map was upgraded from format v1, the old modules sit in placeholder domains (`ungrouped`, `platform`) and placeholder actors. Phases 1 and 3 replace them; `delete` the placeholders once nothing uses them.
 
@@ -92,14 +92,17 @@ If you cannot run them, read the routing code itself. Save with `save_inventory`
 For every uncovered entry, trace from the trigger to the final effect and save it with `save_trace`, then go on to the next. `get_status` lists the uncovered entries, by area.
 
 - Each step is one hop between **two named boxes** (an actor, container or module id), with a `kind`: `http`, `ws`, `queue`, `event`, `webhook`, `db`, `cache`, `storage`, `call`, `email`, `sms`, `push` or `return`. `from == to` is an internal hop.
-- `label` is what crosses the arrow (`POST /api/v1/orders/`, `send_receipt task`). `action` is what the receiving box does, **naming the real function, class or component**.
+- `label` is what crosses the arrow (`POST /api/v1/orders/`, `send_receipt task`). The title (`label`) names what this step does, not what the previous step passed on. `action` is what the receiving box does, **naming the real function, class or component**.
 - An async hand-off (enqueue, `transaction.on_commit`, a webhook that arrives later) MUST be its own step with `async: true`.
 - Add `returns` for request/response hops (`201 + order id`, `302 to the Stripe page`).
+- Cite the line with the code itself: not a blank line, a comment or a closing bracket.
 - Cite only lines you read, as `path:line` or `path:start-end`, with `confidence: "verified"`. Anything you could not confirm is `confidence: "likely"` with no `code`.
 - `entry` is the inventory entry that starts the trace (by name, or `{ kind, name }` if two kinds share the name). `covers` lists the other entries the same trace exercises, such as related CRUD endpoints of one resource.
 - `area` is the domain id.
 
 After each area, call `get_status` and continue with the next area.
+
+**Sharing the work.** If you can run several agents, give each one business area: it saves only the entry points, code paths and journeys of that area. Only one agent (you) changes what all areas share: people, running parts, business areas, modules and the links between them. Saves wait for each other, so nothing is lost.
 
 ## Phase 7: Business processes
 
@@ -107,7 +110,8 @@ For each user-meaningful outcome, write a process with `save_process` in **busin
 
 - exactly one `start`; `step`s and `wait`s with `next: ["node-id"]`; `decision`s with two or more labelled branches `next: [{ "when": "Paid", "to": "…" }, …]`; at least one `end`; `failure` nodes for the ways it goes wrong.
 - `actor` on a node is its lane: an actor id, or `"system"`.
-- Link each step to the trace steps that implement it: `implementedBy: [{ "trace": "checkout", "steps": [2, 3] }]` (steps are 1-based).
+- Link each step to the trace steps that implement it: `implementedBy: [{ "trace": "checkout", "steps": [2, 3] }]` (steps are 1-based). Link `decision` and `failure` nodes as well, to the step whose code decides or refuses; aim for 8 in 10 decisions.
+- When payment, sign-in, permission or an outside service is involved, ask "What happens when this is refused?", read the code, and add a `failure` node with the answer.
 - A process often spans several traces: "Learner subscribes" = the checkout trace + the payment webhook trace + the welcome-email task trace.
 - One process per real business capability, not one per endpoint. A typical app has 30–80. CRUD-only screens ("Admin manages locations") can share one "Manage reference data" process.
 - Put business rules you read in the code in `rules` ("A refund is only possible within 14 days").
@@ -119,8 +123,10 @@ A process can only be saved once its area has at least one trace.
 1. Run `refresh_links`, then `check_refs`, and fix every stale reference it lists (re-read the code; update the trace with the new line, or downgrade the step to `likely`).
 2. Write the plain words: call `get_plain_todo`, write what it lists with `save_plain`, and repeat until nothing is left. Short everyday sentences for someone who does not code; no code, technology names or jargon. If you run out of room, say that `/flow-diag:simplify` continues it.
 3. Once every phase is complete and you have read the code behind every trace in this run, call `mark_checked` without ids: it records the commit the map is true for.
-4. Call `open_map` with `view: "architecture"` and `level: 1`, or with `view: "process"` and the most important process id.
-5. Report to the user, briefly: coverage per area (covered/total), the number of processes and traces, how many steps are `likely`, and anything you could not confirm. If you had to stop early, say what remains: the next run resumes from `get_status`.
+4. Spot check: call `spot_check`. It picks 10 random steps. Have an agent that did not write the map read the code and judge them (if you cannot start one, re-read the code yourself), then call it again with the results. Fix what is wrong.
+5. Call `open_map` with `view: "architecture"` and `level: 1`, or with `view: "process"` and the most important process id.
+6. Report to the user, briefly: the spot check score as it is ("9 of 10 correct"), coverage per area (covered/total), the number of processes and traces, how many steps are `likely`, and anything you could not confirm. If you had to stop early, say what remains: the next run resumes from `get_status`.
+7. Offer to let agents use the map by themselves: call `setup` with `what: "instructions"` and no `confirm`. It returns the exact text and the file. Show both, ask, and call it again with `confirm: true` only on a yes. In Claude Code also offer `what: "turn-note"` in one sentence. Do not ask again if they say no.
 
 ## Writing rules
 

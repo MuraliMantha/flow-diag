@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { Fragment, useEffect, useMemo, useState } from "react";
 import { areaCoverage, type EntryStatus, type InventoryRow } from "../../../src/shared/inventory";
 import type { FlowMap } from "../../../src/shared/schema";
 import type { RefReport, StaleRef } from "../api";
@@ -22,10 +22,11 @@ interface Props {
   onOpenBox: (id: string) => void;
 }
 
-type SortKey = "kind" | "name" | "area" | "container" | "module" | "traces" | "status";
+type SortKey = "kind" | "name" | "container" | "module" | "traces" | "status";
 
 const STATUS_NAMES: Record<EntryStatus, string> = { covered: "Explained", uncovered: "Not explained", ignored: "Ignored", stale: "Outdated link" };
 const STATUS_ORDER: EntryStatus[] = ["stale", "uncovered", "covered", "ignored"];
+const UPKEEP = " upkeep";
 const FIRST_SLICE = 80;
 const NEXT_SLICE = 200;
 
@@ -35,6 +36,18 @@ function whereTarget(where: string): { trace: string; step?: number } | { box: s
   if (t) return { trace: t[1]!, ...(t[2] ? { step: Number(t[2]) } : {}) };
   const b = where.match(/^(?:module|container) (\S+)/);
   return b ? { box: b[1]! } : null;
+}
+
+/** The first `limit` rows over all open groups; every group keeps its heading once it is reached. */
+function sliced(groups: Array<{ id: string; name: string; list: InventoryRow[] }>, limit: number, folded: (id: string) => boolean) {
+  let left = limit;
+  const out: Array<{ id: string; name: string; total: number; list: InventoryRow[] }> = [];
+  for (const g of groups) {
+    const list = folded(g.id) ? [] : g.list.slice(0, Math.max(0, left));
+    left -= list.length;
+    if (list.length || folded(g.id) || !g.list.length) out.push({ ...g, total: g.list.length, list });
+  }
+  return out;
 }
 
 export function InventoryView({ projectId, onRepaired, map, root, rows, refs, refsError, initialQuery, initialStatus, showStale, onOpenTrace, onOpenBox }: Props) {
@@ -68,7 +81,7 @@ export function InventoryView({ projectId, onRepaired, map, root, rows, refs, re
         (!kind || r.kind === kind) &&
         (!area || r.area === area) &&
         (!status || r.status === status) &&
-        (!q || [r.name, r.code, r.area, areaName(r.area), r.module, r.container, ...r.traces.map((t) => names.get(`t:${t}`))].some((s) => s?.toLowerCase().includes(q))),
+        (!q || [r.name, r.plain, r.code, r.area, areaName(r.area), r.module, r.container, ...r.traces.map((t) => names.get(`t:${t}`))].some((s) => s?.toLowerCase().includes(q))),
     );
     const val = (r: InventoryRow): string | number => {
       switch (sort.key) {
@@ -76,8 +89,6 @@ export function InventoryView({ projectId, onRepaired, map, root, rows, refs, re
           return r.traces.length;
         case "status":
           return STATUS_ORDER.indexOf(r.status);
-        case "area":
-          return areaName(r.area);
         case "container":
           return r.container ? names.get(`c:${r.container}`) ?? r.container : "";
         case "module":
@@ -100,6 +111,17 @@ export function InventoryView({ projectId, onRepaired, map, root, rows, refs, re
     const t = window.setTimeout(() => setLimit((l) => l + NEXT_SLICE), 16);
     return () => window.clearTimeout(t);
   }, [limit, shown.length]);
+
+  // One block per business area; upkeep that no user starts goes last and folded.
+  const groups = useMemo(() => {
+    const by = new Map<string, InventoryRow[]>();
+    for (const r of shown) by.set(r.upkeep ? UPKEEP : r.area, [...(by.get(r.upkeep ? UPKEEP : r.area) ?? []), r]);
+    return [...by].map(([id, list]) => ({ id, name: id === UPKEEP ? "Internal upkeep" : names.get(`d:${id}`) ?? id, list })).sort((a, b) => Number(a.id === UPKEEP) - Number(b.id === UPKEEP) || a.name.localeCompare(b.name));
+  }, [shown, names]);
+  const [folded, setFolded] = useState<Record<string, boolean>>({ [UPKEEP]: true });
+  // While looking for something, nothing stays hidden.
+  const looking = !!(q || kind || area || status);
+  const isFolded = (id: string) => (looking ? false : folded[id] ?? false);
 
   const head = (key: SortKey, label: string) => (
     <th scope="col" aria-sort={sort.key === key ? (sort.dir === 1 ? "ascending" : "descending") : "none"}>
@@ -148,17 +170,17 @@ export function InventoryView({ projectId, onRepaired, map, root, rows, refs, re
         {refs?.noSource ? (
           <p className="muted small">The code is not here: none of the {refs.checked} code references exist under this project, so they are not checked.</p>
         ) : null}
-        {refs && refs.stale.length && !refs.noSource ? (
+        {refs && refs.stale.length + refs.empty.length && !refs.noSource ? (
           <section className={`inv-stale${staleOpen ? " is-open" : ""}`}>
             <button type="button" className="inv-stale-head" aria-expanded={staleOpen} onClick={() => setStaleOpen((o) => !o)}>
-              <span aria-hidden="true">⚠</span> {refs.stale.length} outdated link{refs.stale.length === 1 ? "" : "s"} to the code, of {refs.checked}
+              <span aria-hidden="true">⚠</span> {[refs.stale.length ? `${refs.stale.length} outdated` : "", refs.empty.length ? `${refs.empty.length} on an empty line` : ""].filter(Boolean).join(", ")}: links to the code to look at, of {refs.checked}
               <span className="muted small">{staleOpen ? "Hide" : "Show"}</span>
             </button>
             {staleOpen ? (
               <>
-                <RepairLinks projectId={projectId} onDone={onRepaired} />
+                {refs.stale.length ? <RepairLinks projectId={projectId} onDone={onRepaired} /> : null}
                 <ul className="inv-stale-list">
-                  {refs.stale.map((s: StaleRef, i) => {
+                  {[...refs.stale, ...refs.empty].map((s: StaleRef, i) => {
                     const target = whereTarget(s.where);
                     return (
                       <li key={`${s.where}|${s.ref}|${i}`}>
@@ -220,9 +242,8 @@ export function InventoryView({ projectId, onRepaired, map, root, rows, refs, re
             <table className="inv-table">
               <thead>
                 <tr>
+                  {head("name", "What it is")}
                   {head("kind", "Kind")}
-                  {head("name", "Name")}
-                  {head("area", "Area")}
                   {head("container", "Runs in")}
                   {head("module", "Module")}
                   {head("traces", "In code")}
@@ -230,54 +251,65 @@ export function InventoryView({ projectId, onRepaired, map, root, rows, refs, re
                 </tr>
               </thead>
               <tbody>
-                {shown.slice(0, limit).map((r) => (
-                  <tr key={r.key} className={`inv-row is-${r.status}`} onClick={() => open(r)} tabIndex={0} onKeyDown={(e) => e.key === "Enter" && open(r)}>
-                    <td>
-                      <span className="entry-kind">{r.kind}</span>
-                    </td>
-                    <td className="inv-name">
-                      <code>{r.name}</code>
-                      {r.code ? (
-                        <ul className="code-list inv-code" onClick={(e) => e.stopPropagation()}>
-                          <CodeRef root={root} value={r.code} />
-                        </ul>
-                      ) : null}
-                    </td>
-                    <td>{areaName(r.area)}</td>
-                    <td>{r.container ? names.get(`c:${r.container}`) ?? r.container : ""}</td>
-                    <td>{r.module ? names.get(`m:${r.module}`) ?? r.module : ""}</td>
-                    <td>
-                      {r.traces.length ? (
-                        <span className="inv-traces">
-                          {r.traces.slice(0, 2).map((t) => (
-                            <button
-                              key={t}
-                              type="button"
-                              className="link-btn"
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                onOpenTrace(t);
-                              }}
-                            >
-                              {names.get(`t:${t}`) ?? t}
-                            </button>
-                          ))}
-                          {r.traces.length > 2 ? <span className="muted small">+{r.traces.length - 2}</span> : null}
-                        </span>
-                      ) : (
-                        <span className="muted">none</span>
-                      )}
-                    </td>
-                    <td>
-                      <span className={`inv-status is-${r.status}`} title={r.note}>
-                        {STATUS_NAMES[r.status]}
-                      </span>
-                    </td>
-                  </tr>
+                {sliced(groups, limit, isFolded).map((g) => (
+                  <Fragment key={g.id}>
+                    <tr className="inv-group">
+                      <th scope="colgroup" colSpan={6}>
+                        <button type="button" aria-expanded={!isFolded(g.id)} disabled={looking} onClick={() => setFolded((x) => ({ ...x, [g.id]: !isFolded(g.id) }))}>
+                          <span aria-hidden="true">{isFolded(g.id) ? "▸" : "▾"}</span> {g.name} <span className="count">{g.total}</span>
+                        </button>
+                      </th>
+                    </tr>
+                    {g.list.map((r) => (
+                        <tr key={r.key} className={`inv-row is-${r.status}`} onClick={() => open(r)} tabIndex={0} onKeyDown={(e) => e.key === "Enter" && open(r)}>
+                          <td className="inv-name">
+                            {r.plain ? <span className="inv-plain">{r.plain}</span> : null}
+                            <code>{r.name}</code>
+                            {r.code ? (
+                              <ul className="code-list inv-code" onClick={(e) => e.stopPropagation()}>
+                                <CodeRef root={root} value={r.code} />
+                              </ul>
+                            ) : null}
+                          </td>
+                          <td>
+                            <span className="entry-kind">{r.kind}</span>
+                          </td>
+                          <td>{r.container ? names.get(`c:${r.container}`) ?? r.container : ""}</td>
+                          <td>{r.module ? names.get(`m:${r.module}`) ?? r.module : ""}</td>
+                          <td>
+                            {r.traces.length ? (
+                              <span className="inv-traces">
+                                {r.traces.slice(0, 2).map((t) => (
+                                  <button
+                                    key={t}
+                                    type="button"
+                                    className="link-btn"
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      onOpenTrace(t);
+                                    }}
+                                  >
+                                    {names.get(`t:${t}`) ?? t}
+                                  </button>
+                                ))}
+                                {r.traces.length > 2 ? <span className="muted small">+{r.traces.length - 2}</span> : null}
+                              </span>
+                            ) : (
+                              <span className="muted">none</span>
+                            )}
+                          </td>
+                          <td>
+                            <span className={`inv-status is-${r.status}`} title={r.note}>
+                              {STATUS_NAMES[r.status]}
+                            </span>
+                          </td>
+                        </tr>
+                    ))}
+                  </Fragment>
                 ))}
                 {shown.length === 0 ? (
                   <tr>
-                    <td colSpan={7} className="inv-none muted">
+                    <td colSpan={6} className="inv-none muted">
                       No entry matches these filters.
                     </td>
                   </tr>

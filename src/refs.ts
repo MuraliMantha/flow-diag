@@ -1,11 +1,11 @@
 import { promises as fs } from "node:fs";
 import path from "node:path";
 import { checkedPaths, loader, movesSinceMap } from "./changes.js";
-import { compare, enclosing, printsOf } from "./fingerprint.js";
+import { compare, emptyAt, enclosing, printsOf } from "./fingerprint.js";
 import { movedLine, type FileChange } from "./git.js";
-import { parseRef } from "./shared/ref.js";
+import { parseRef, symbolsIn } from "./shared/ref.js";
 
-export { parseRef };
+export { parseRef, symbolsIn };
 import type { FlowMap } from "./shared/schema.js";
 
 /**
@@ -25,6 +25,8 @@ export interface StaleRef {
 export interface RefReport {
   checked: number;
   stale: StaleRef[];
+  /** Links to a line without code: wrong from the start, so nothing can say where they should go. For a look, never moved by itself. */
+  empty: StaleRef[];
   /**
    * True when not one referenced file exists under the root: the map is being
    * read without its code (an example, a map shared on its own, or the wrong
@@ -34,20 +36,6 @@ export interface RefReport {
 }
 
 const NEAR = 30;
-
-/** Code names in prose: CamelCase, snake_case, `Service.grant` and `provision()`. */
-export function symbolsIn(text: string): string[] {
-  const out = new Set<string>();
-  // One plain word counts when it is written as code: called, or a member of a class.
-  const plain = new Set([...text.matchAll(/\b([A-Za-z_]\w{2,})\(/g), ...text.matchAll(/\b[A-Z][A-Za-z0-9_]*[a-z][A-Za-z0-9_]*\.([a-z_]\w{2,})\b/g)].map((m) => m[1]!));
-  for (const m of text.matchAll(/[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*/g)) {
-    for (const part of m[0].split(".")) {
-      const isCode = /_/.test(part) || /[a-z][A-Z]/.test(part) || /^[A-Z][a-z0-9]+[A-Z]/.test(part);
-      if ((isCode && part.length >= 4) || plain.has(part)) out.add(part);
-    }
-  }
-  return [...out];
-}
 
 interface Target {
   where: string;
@@ -82,6 +70,30 @@ function targets(map: FlowMap): Target[] {
   return out;
 }
 
+/** A link that names a line must show code. A range counts when any line in it does. */
+function pointsAtNothing(lines: string[], ref: string, symbols: string[]): Omit<StaleRef, "where"> | null {
+  const { file, line, end } = parseRef(ref);
+  if (line === undefined || line < 1 || line > lines.length) return null;
+  const why = emptyAt(lines[line - 1]!, file);
+  if (!why || (end !== undefined && lines.slice(line, end).some((l) => !emptyAt(l, file)))) return null;
+  // The right line is usually close: say so only when it holds a name from the step.
+  const near = [1, -1, 2, -2, 3, -3, 4, -4, 5, -5].map((d) => line + d).find((n) => lines[n - 1] !== undefined && !emptyAt(lines[n - 1]!, file) && symbols.some((s) => lines[n - 1]!.includes(s)));
+  return { ref, problem: `points at an empty line (${why})`, ...(near ? { suggestion: `${file}:${near}` } : {}) };
+}
+
+/** The links of one code path that point at nothing, to say so while it is being saved. */
+export async function emptyLinks(root: string, map: FlowMap, trace: string): Promise<StaleRef[]> {
+  const load = loader(root);
+  const out: StaleRef[] = [];
+  for (const [i, s] of (map.traces.find((t) => t.id === trace)?.steps ?? []).entries())
+    for (const c of s.code ?? []) {
+      const f = await load(parseRef(c).file);
+      const hit = f && pointsAtNothing(f.lines, c, symbolsIn(s.action));
+      if (hit) out.push({ where: `trace ${trace} step ${i + 1}`, ...hit });
+    }
+  return out;
+}
+
 export async function checkRefs(root: string, map: FlowMap): Promise<RefReport> {
   const files = new Map<string, Promise<{ kind: "file"; lines: string[] } | { kind: "dir" } | { kind: "missing" }>>();
   const load = (abs: string) => {
@@ -103,8 +115,11 @@ export async function checkRefs(root: string, map: FlowMap): Promise<RefReport> 
   };
 
   const stale: StaleRef[] = [];
+  const empty: StaleRef[] = [];
+  /** Links on an empty line that may have been right before the code moved: looked up in git below. */
+  const unsure: Array<{ at: StaleRef; line: number; file: string; lines: string[] }> = [];
   /** Links that only look wrong because no name in the step is near: confirmed against git below. */
-  const doubt: Array<{ at: StaleRef; line: number; file: string }> = [];
+  const doubt: Array<{ at: StaleRef; line: number; file: string; nothing: StaleRef | null }> = [];
   const all = targets(map);
   const code = loader(root);
   const { skip } = await checkedPaths(root, map, code);
@@ -126,41 +141,66 @@ export async function checkRefs(root: string, map: FlowMap): Promise<RefReport> 
       stale.push({ where: t.where, ref: t.ref, problem: `line ${line} is past the end of the file (${got.lines.length} lines)`, ...suggest(got.lines, t.symbols, file) });
       continue;
     }
+    const hollow = pointsAtNothing(got.lines, t.ref, t.symbols);
+    const nothing = hollow && { where: t.where, ...hollow };
+    const settle = () => {
+      if (nothing) unsure.push({ at: nothing, line, file, lines: got.lines });
+    };
     // Checked before and the same since: right, whatever the step calls it.
     const print = t.trace && printsOf(map, t.trace.id)?.[t.trace.n];
     if (print) {
       const seen = await compare(code, t.ref, print);
-      if (seen.state === "same") continue;
+      if (seen.state === "same") {
+        if (nothing) empty.push(nothing);
+        continue;
+      }
       if (seen.state === "moved") {
         stale.push({ where: t.where, ref: t.ref, problem: `the code moved to line ${seen.line}`, suggestion: `${file}:${seen.line}` });
         continue;
       }
-    } else if (t.trace && skip.has(t.trace.id)) continue;
-    if (t.symbols.length === 0) continue;
+    }
+    if (!print && t.trace && skip.has(t.trace.id)) {
+      if (nothing) empty.push(nothing);
+      continue;
+    }
+    if (t.symbols.length === 0) {
+      settle();
+      continue;
+    }
     const lo = Math.max(0, line - 1 - NEAR);
     const hi = Math.min(got.lines.length, line + NEAR);
     const window = got.lines.slice(lo, hi).join("\n");
     // Far below its class heading is still inside that class.
-    if (t.symbols.some((s) => window.includes(s)) || named(enclosing(got.lines, line), t.symbols)) continue;
+    if (t.symbols.some((s) => window.includes(s)) || named(enclosing(got.lines, line), t.symbols)) {
+      settle();
+      continue;
+    }
     const hint = suggest(got.lines, t.symbols, file);
     // Only flag when a named symbol exists elsewhere in the file: prose may name things that are not in this file.
     if (hint.suggestion) {
       const at = { where: t.where, ref: t.ref, problem: `none of ${t.symbols.slice(0, 3).join(", ")} appear within ${NEAR} lines of line ${line}`, ...hint };
       stale.push(at);
-      doubt.push({ at, line, file });
-    }
+      doubt.push({ at, line, file, nothing });
+    } else settle();
   }
-  if (doubt.length) {
+  if (doubt.length || unsure.length) {
     // The step names nothing nearby, but the cited line has not changed or moved since the map was checked: it is right.
     const moves = await movesSinceMap(root, map);
-    if (moves)
-      for (const d of doubt) {
-        const c = moves.get(d.file);
-        if (!c || (c.status === "changed" && c.hunks && movedLine(c.hunks, d.line) === d.line)) stale.splice(stale.indexOf(d.at), 1);
-      }
+    for (const d of doubt) {
+      const c = moves?.get(d.file);
+      if (!moves || (c && !(c.status === "changed" && c.hunks && movedLine(c.hunks, d.line) === d.line))) continue;
+      stale.splice(stale.indexOf(d.at), 1);
+      if (d.nothing) empty.push(d.nothing);
+    }
+    for (const u of unsure) {
+      const c = moves?.get(u.file);
+      const to = c?.hunks ? movedLine(c.hunks, u.line) : null;
+      if (to && to !== u.line && u.lines[to - 1] !== undefined && !emptyAt(u.lines[to - 1]!, u.file)) stale.push({ where: u.at.where, ref: u.at.ref, problem: `the code moved to line ${to}`, suggestion: `${u.file}:${to}` });
+      else empty.push(u.at);
+    }
   }
   const noSource = all.length > 0 && stale.length === all.length && stale.every((s) => s.problem === "file not found");
-  return { checked: all.length, stale, noSource };
+  return { checked: all.length, stale, empty, noSource };
 }
 
 const escape = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
@@ -239,7 +279,7 @@ export async function planRepair(root: string, map: FlowMap): Promise<RepairPlan
         if (renamed && move(undefined, why)) continue;
       } else if (c?.hunks) {
         const at = movedLine(c.hunks, line);
-        if (at && at <= code.lines.length && (!t.symbols.length ? renamed : named(enclosing(code.lines, at), t.symbols)) && move(at, why)) continue;
+        if (at && at <= code.lines.length && (s.problem.startsWith("the code moved") || (!t.symbols.length ? renamed : named(enclosing(code.lines, at), t.symbols))) && move(at, why)) continue;
       }
     }
     review.push(s);

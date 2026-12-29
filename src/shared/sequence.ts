@@ -17,6 +17,10 @@ export interface Participant {
   kind: string;
   external: boolean;
   x: number;
+  /** The name wrapped between words, never inside one. */
+  lines: string[];
+  /** The small line under the name, wrapped. */
+  subLines: string[];
 }
 
 export type SeqRow =
@@ -33,8 +37,14 @@ export type SeqRow =
       async: boolean;
       likely: boolean;
       label: string;
-      /** The label wrapped to the room it has. */
+      /** What it says: the plain sentence when there is one, else the label. Wrapped to the room it has. */
       lines: string[];
+      /** The code name, under the plain sentence. */
+      code: string[];
+      /** Middle of the text (its left edge for an internal step), the baseline of its last line, and its top. */
+      tx: number;
+      ty: number;
+      top: number;
       condition?: string;
     }
   | { type: "return"; n: number; y: number; x1: number; x2: number; label: string; lines: string[] };
@@ -54,6 +64,8 @@ export interface SequenceLayout {
   height: number;
   colWidth: number;
   headerHeight: number;
+  /** Column heads have room for an icon. */
+  icons: boolean;
   participants: Participant[];
   /** The system boundary around the internal columns, if there are external ones. */
   boundary: { x0: number; x1: number } | null;
@@ -66,6 +78,7 @@ export interface SequenceLayout {
 export const SEQ = {
   pad: 24,
   header: 64,
+  codeLine: 14,
   /** Narrowest column when the diagram has to fit the screen. */
   tightCol: 148,
   minCol: 170,
@@ -77,13 +90,13 @@ export const SEQ = {
   breakRow: 34,
 } as const;
 
-function describe(map: FlowMap, id: string): Omit<Participant, "x"> {
+function describe(map: FlowMap, id: string): Omit<Participant, "x" | "lines" | "subLines"> {
   const a = map.actors.find((x) => x.id === id);
   if (a) return { id, name: a.name, sub: a.kind === "person" ? "person" : a.kind === "system" ? "schedule" : "external caller", type: "actor", kind: a.kind, external: a.kind === "external" };
   const c = map.containers.find((x) => x.id === id);
   if (c) {
     const external = c.kind === "external" || c.external === true;
-    return { id, name: c.name, sub: c.tech ?? c.kind, type: "container", kind: external ? "external" : c.kind, external };
+    return { id, name: c.name, sub: c.tech?.split(" · ")[0] ?? c.kind, type: "container", kind: external ? "external" : c.kind, external };
   }
   const m = map.modules.find((x) => x.id === id);
   if (m) return { id, name: m.name, sub: map.containers.find((c2) => c2.id === m.container)?.name ?? m.container, type: "module", kind: "module", external: false };
@@ -92,6 +105,11 @@ function describe(map: FlowMap, id: string): Omit<Participant, "x"> {
 
 /** Characters that fit in `px`: 13px mono for labels. */
 const chars = (px: number, per = 7.9) => Math.max(8, Math.floor(px / per));
+
+/** Width of a letter in a column name. */
+const NAME = 7.6;
+/** Widest a step's text gets when its arrow is short. */
+const TEXT = 340;
 
 /** `room`: the width of the canvas. Columns get narrower to fit it, down to a readable minimum. */
 export function sequenceLayout(map: FlowMap, trace: Trace, room = Infinity): SequenceLayout {
@@ -103,16 +121,26 @@ export function sequenceLayout(map: FlowMap, trace: Trace, room = Infinity): Seq
   const outside = described.filter((p) => p.external);
   const ordered = [...callers, ...internal, ...outside];
 
+  const word = Math.max(1, ...ordered.flatMap((p) => p.name.split(/\s+/).map((w) => w.length)));
   const longest = Math.max(...ordered.map((p) => Math.max(p.name.length * 7.4, (p.sub ?? "").length * 6.6)), 0);
   const natural = Math.min(SEQ.maxCol, Math.max(SEQ.minCol, longest + 70));
-  const colWidth = Math.floor(Math.min(natural, Math.max(SEQ.tightCol, (room - SEQ.pad * 2) / Math.max(1, ordered.length))));
-  const participants: Participant[] = ordered.map((p, i) => ({ ...p, x: SEQ.pad + i * colWidth + colWidth / 2 }));
+  const colWidth = Math.floor(Math.min(Math.max(natural, Math.ceil(word * NAME) + 46), Math.max(SEQ.tightCol, Math.ceil(word * NAME) + 46, (room - SEQ.pad * 2) / Math.max(1, ordered.length))));
+  const icons = colWidth >= 200;
+  const headRoom = colWidth - 16 - (icons ? 68 : 30);
+  const participants: Participant[] = ordered.map((p, i) => ({
+    ...p,
+    x: SEQ.pad + i * colWidth + colWidth / 2,
+    lines: wrapText(p.name, Math.max(word, Math.floor(headRoom / NAME))),
+    subLines: p.sub ? wrapText(p.sub, Math.max(8, Math.floor(headRoom / 6.8))) : [],
+  }));
+  const headerHeight = Math.max(SEQ.header, 12 + 18 + Math.max(0, ...participants.map((p) => p.lines.length * 17 + p.subLines.length * 14)));
+  const fullWidth = SEQ.pad * 2 + ordered.length * colWidth;
   const xOf = new Map(participants.map((p) => [p.id, p.x]));
 
   const rows: SeqRow[] = [];
   const frames: SeqFrame[] = [];
   const stepTop: Record<number, number> = {};
-  let y = SEQ.header + 20;
+  let y: number = headerHeight + 20;
   let open: SeqFrame | null = null;
   let right = 0;
   const closeFrame = () => {
@@ -150,13 +178,25 @@ export function sequenceLayout(map: FlowMap, trace: Trace, room = Infinity): Seq
     const x1 = xOf.get(s.from)!;
     const x2 = xOf.get(s.to)!;
     const self = s.from === s.to;
-    const lines = wrapText(s.label, chars(self ? colWidth - 62 : Math.abs(x2 - x1) - 44));
-    const h = self ? SEQ.selfRow + Math.max(0, lines.length - 2) * SEQ.line : SEQ.stepRow + (lines.length - 1) * SEQ.line;
-    if (self) right = Math.max(right, x1 + 48 + Math.max(...lines.map((l) => l.length)) * 7.9 + 8);
+    const span = Math.abs(x2 - x1);
+    // Sentences are read as text, code names as code.
+    const per = s.plain ? 7 : 7.9;
+    const roomFor = self ? Math.max(colWidth - 62, s.plain ? TEXT : 0) : Math.max(span - 44, Math.min(TEXT, fullWidth - SEQ.pad * 2));
+    const lines = wrapText(s.plain ?? s.label, chars(roomFor, per));
+    const code = s.plain ? wrapText(s.label, chars(roomFor, 6.8)) : [];
+    const wide = Math.max(...lines.map((l) => l.length * per), ...code.map((l) => l.length * 6.8));
+    const under = code.length * SEQ.codeLine + (code.length ? 2 : 0);
+    // Text wider than its arrow goes above the step's number.
+    const lift = !self && wide > span - 44 ? 18 : 0;
+    const h = self ? SEQ.selfRow + Math.max(0, (lines.length - 2) * SEQ.line + under) : SEQ.stepRow + (lines.length - 1) * SEQ.line + under + lift;
+    if (self) right = Math.max(right, x1 + 48 + wide + 8);
+    const at = self ? y + SEQ.selfRow - 18 : y + h - 18;
+    const mid = (x1 + x2) / 2 + (x2 > x1 ? 12 : -12);
+    const ty = self ? at - 20 + (lines.length - 1) * SEQ.line + under : at - 10 - lift;
     rows.push({
       type: "step",
       n,
-      y: self ? y + SEQ.selfRow - 18 : y + h - 18,
+      y: at,
       x1,
       x2,
       self,
@@ -165,6 +205,10 @@ export function sequenceLayout(map: FlowMap, trace: Trace, room = Infinity): Seq
       likely: s.confidence === "likely",
       label: s.label,
       lines,
+      code,
+      tx: self ? x1 + 48 : lift ? Math.max(SEQ.pad + wide / 2, Math.min(fullWidth - SEQ.pad - wide / 2, (x1 + x2) / 2)) : mid,
+      ty,
+      top: ty - under - (lines.length - 1) * SEQ.line - 14,
       ...(s.condition ? { condition: s.condition } : {}),
     });
     y += h;
@@ -194,10 +238,11 @@ export function sequenceLayout(map: FlowMap, trace: Trace, room = Infinity): Seq
       : null;
 
   return {
-    width: Math.ceil(Math.max(SEQ.pad * 2 + participants.length * colWidth, right)),
+    width: Math.ceil(Math.max(fullWidth, right)),
     height: y + 36,
     colWidth,
-    headerHeight: SEQ.header,
+    headerHeight,
+    icons,
     participants,
     boundary,
     rows,

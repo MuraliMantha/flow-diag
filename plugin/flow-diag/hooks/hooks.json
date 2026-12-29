@@ -1,0 +1,16 @@
+{
+  "description": "After a turn that changed code, one line about the journeys it affects. Does nothing until a project turns it on with 'flow-diag setup --turn-note'.",
+  "hooks": {
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node \"${CLAUDE_PLUGIN_ROOT}/hooks/turn-note.mjs\"",
+            "timeout": 5
+          }
+        ]
+      }
+    ]
+  }
+}

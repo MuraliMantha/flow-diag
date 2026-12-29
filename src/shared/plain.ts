@@ -255,16 +255,18 @@ export function plainTodo(map: FlowMap, area?: string, limit = 60): { left: numb
     ...map.containers.filter((c) => !c.plainName || !c.plain).map((c) => ({ id: c.id, name: c.name, kind: c.kind, summary: c.summary })),
     ...map.actors.filter((a) => needsName(a) && (!a.plainName || !a.plain)).map((a) => ({ id: a.id, name: a.name, kind: a.kind, summary: a.summary })),
   ];
-  const areas = new Map<string, { nodes: unknown[]; steps: unknown[]; entries: unknown[]; importance: unknown[]; domains: unknown[] }>();
+  const areas = new Map<string, { nodes: unknown[]; steps: unknown[]; entries: unknown[]; domains: unknown[] }>();
   const at = (id: string) => {
     let a = areas.get(id);
-    if (!a) areas.set(id, (a = { nodes: [], steps: [], entries: [], importance: [], domains: [] }));
+    if (!a) areas.set(id, (a = { nodes: [], steps: [], entries: [], domains: [] }));
     return a;
   };
   for (const d of map.domains) if (!d.plain) at(d.id).domains.push({ id: d.id, name: d.name, summary: d.summary });
   const traces = new Map(map.traces.map((t) => [t.id, t]));
+  // Decided once for the whole project: per area, everything looks important.
+  const who = new Map(map.actors.map((a) => [a.id, a.name]));
+  const importance = map.processes.filter((p) => !p.importance).map((p) => ({ process: p.id, who: who.get(p.actor) ?? p.actor, name: p.name, area: p.area }));
   for (const p of map.processes) {
-    if (!p.importance) at(p.area).importance.push({ process: p.id, name: p.name, outcome: p.outcome });
     for (const n of p.nodes)
       if (!n.detail)
         at(p.area).nodes.push({
@@ -278,13 +280,18 @@ export function plainTodo(map: FlowMap, area?: string, limit = 60): { left: numb
   }
   for (const t of map.traces) t.steps.forEach((s, i) => !s.plain && at(t.area).steps.push({ trace: t.id, step: i + 1, from: names.get(s.from), to: names.get(s.to), label: s.label, action: s.action, ...(s.returns ? { returns: s.returns } : {}) }));
   for (const e of map.inventory) if (!e.plain && !e.ignored) at(e.area ?? "Other").entries.push({ kind: e.kind, name: e.name });
-  const size = (a: { nodes: unknown[]; steps: unknown[]; entries: unknown[]; importance: unknown[]; domains: unknown[] }) => a.nodes.length + a.steps.length + a.entries.length + a.importance.length + a.domains.length;
+  const size = (a: { nodes: unknown[]; steps: unknown[]; entries: unknown[]; domains: unknown[] }) => a.nodes.length + a.steps.length + a.entries.length + a.domains.length;
   const list = [...areas].map(([id, a]) => ({ area: id, left: size(a) })).filter((a) => a.left).sort((a, b) => a.area.localeCompare(b.area));
-  const left = list.reduce((n, a) => n + a.left, 0) + parts.length + (map.project.plain ? 0 : 1);
+  const left = list.reduce((n, a) => n + a.left, 0) + parts.length + importance.length + (map.project.plain ? 0 : 1);
   const work: Record<string, unknown> = {};
-  if (!area && (!map.project.plain || parts.length)) {
+  if (!area && (!map.project.plain || parts.length || importance.length)) {
     if (!map.project.plain) work.project = map.project;
     if (parts.length) work.parts = parts;
+    if (importance.length) {
+      work.importance = importance;
+      const chosen = map.processes.filter((p) => p.importance === 1).map((p) => ({ process: p.id, who: who.get(p.actor) ?? p.actor }));
+      if (chosen.length) work.already_most_important = chosen;
+    }
     return { left, areas: list, work };
   }
   const chosen = area ?? list[0]?.area;
@@ -292,7 +299,7 @@ export function plainTodo(map: FlowMap, area?: string, limit = 60): { left: numb
   if (a) {
     let room = limit;
     work.area = chosen;
-    for (const k of ["domains", "importance", "nodes", "steps", "entries"] as const) {
+    for (const k of ["domains", "nodes", "steps", "entries"] as const) {
       const part = a[k].slice(0, room);
       room -= part.length;
       if (part.length) work[k] = part;

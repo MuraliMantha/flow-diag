@@ -14,6 +14,10 @@ export interface InventoryRow {
   container?: string;
   module?: string;
   code?: string;
+  /** The plain sentence, when one is written. */
+  plain?: string;
+  /** Runs inside the app or is started by staff: nobody using the app sees it. */
+  upkeep: boolean;
   traces: string[];
   status: EntryStatus;
   /** Why it is ignored, or what is wrong with its code reference. */
@@ -52,6 +56,8 @@ export function inventoryRows(map: FlowMap, staleRefs: ReadonlyMap<string, strin
       ...(e.container ? { container: e.container } : {}),
       ...(e.module ? { module: e.module } : {}),
       ...(e.code ? { code: e.code } : {}),
+      ...(e.plain ? { plain: e.plain } : {}),
+      upkeep: e.kind === "command" || e.kind === "signal" || !!e.ignored,
       traces,
       status,
       ...(stale ? { note: stale } : e.ignored ? { note: e.ignored.reason } : {}),
